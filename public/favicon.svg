@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180" width="180" height="180">
+  <defs>
+    <linearGradient id="bgB" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#0E3B2E"/>
+      <stop offset="100%" stop-color="#061D17"/>
+    </linearGradient>
+  </defs>
+  <rect width="180" height="180" fill="url(#bgB)"/>
+  <!-- subtle inner rim -->
+  <rect x="14" y="14" width="152" height="152" rx="30" fill="none" stroke="#34D399" stroke-opacity="0.22" stroke-width="2"/>
+  <!-- subtle emerald accent dot -->
+  <circle cx="140" cy="40" r="6" fill="#34D399"/>
+  <!-- crisp Chinese character 荐 -->
+  <text x="90" y="122" text-anchor="middle" fill="#FFFFFF" font-family="Noto Sans CJK SC, PingFang SC, sans-serif" font-size="94" font-weight="700" letter-spacing="-2">荐</text>
+</svg>
