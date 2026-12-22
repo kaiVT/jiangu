@@ -686,7 +686,7 @@ export function holdingChangeSummary(
   holding: Holding,
   snapshots: SnapshotRow[],
   trades: Trade[],
-): { text: string; active: boolean } {
+): { text: string; active: boolean; date: string } {
   const matchedTrades = trades.filter(
     (t) => t.author === holding.author && t.ticker.toUpperCase() === holding.ticker.toUpperCase(),
   );
@@ -706,11 +706,11 @@ export function holdingChangeSummary(
     }
     if (detail.length > 0) parts.push(`(${detail.join(", ")})`);
     const datePart = t.date ? ` · ${shortDate(t.date)}` : "";
-    return { text: `${parts.join(" ")}${datePart}`, active: true };
+    return { text: `${parts.join(" ")}${datePart}`, active: true, date: t.date };
   }
   if (holding.change) {
     const datePart = holding.changeDate ? ` · ${shortDate(holding.changeDate)}` : "";
-    return { text: `${holding.change}${datePart}`, active: !holding.change.includes("无变化") };
+    return { text: `${holding.change}${datePart}`, active: !holding.change.includes("无变化"), date: holding.changeDate || holding.date };
   }
   const snaps = snapshots
     .filter(
@@ -723,15 +723,17 @@ export function holdingChangeSummary(
     return {
       text: `无变化 (${first}–${last} 共${snaps.length}次快照)`,
       active: false,
+      date: "",
     };
   }
   if (snaps.length === 1) {
     return {
       text: `单次快照 (${shortDate(snaps[0].date)})`,
       active: false,
+      date: "",
     };
   }
-  return { text: `快照 ${shortDate(holding.date)}`, active: false };
+  return { text: `快照 ${shortDate(holding.date)}`, active: false, date: "" };
 }
 
 export function money(value: number): string {
@@ -782,4 +784,65 @@ export function quoteStatus(quote: Quote): {
 export function avatarCode(ticker: string): string {
   const clean = ticker.replace(/[^A-Za-z0-9]/g, "");
   return (clean.slice(0, 2) || ticker.slice(0, 2)).toUpperCase();
+}
+
+export function todayEtDateKey(now = new Date()): number {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(now);
+  const y = Number(parts.find((p) => p.type === "year")?.value ?? "0");
+  const m = Number(parts.find((p) => p.type === "month")?.value ?? "0");
+  const d = Number(parts.find((p) => p.type === "day")?.value ?? "0");
+  return y * 10_000 + m * 100 + d;
+}
+
+function dayNumberFromKey(key: number): number {
+  const y = Math.floor(key / 10_000);
+  const m = Math.floor((key % 10_000) / 100);
+  const d = key % 100;
+  return Math.floor(Date.UTC(y, m - 1, d) / 86_400_000);
+}
+
+/** True when `value` (YYYY-MM-DD or YYYY/M/D) is within the last `windowDays` calendar days (inclusive, ET). */
+export function isFreshDate(
+  value: string | undefined,
+  todayKey = todayEtDateKey(),
+  windowDays = 3,
+): boolean {
+  if (!value) return false;
+  const match = value.trim().match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (!match) return false;
+  const key = Number(match[1]) * 10_000 + Number(match[2]) * 100 + Number(match[3]);
+  const diff = dayNumberFromKey(todayKey) - dayNumberFromKey(key);
+  return diff >= 0 && diff <= windowDays;
+}
+
+export function isFreshQuote(quote: Quote, todayKey = todayEtDateKey()): boolean {
+  return isFreshDate(quote.date, todayKey) || isFreshDate(quote.latestDate, todayKey);
+}
+
+export function isFreshHoldingChange(
+  holding: Holding,
+  snapshots: SnapshotRow[],
+  trades: Trade[],
+  todayKey = todayEtDateKey(),
+): boolean {
+  const info = holdingChangeSummary(holding, snapshots, trades);
+  return info.active && isFreshDate(info.date, todayKey);
+}
+
+export function hasFreshAuthorHoldings(
+  authorId: string,
+  holdings: Holding[],
+  snapshots: SnapshotRow[],
+  trades: Trade[],
+  todayKey = todayEtDateKey(),
+): boolean {
+  if (holdings.some((h) => isFreshHoldingChange(h, snapshots, trades, todayKey))) {
+    return true;
+  }
+  return trades.some((t) => t.author === authorId && isFreshDate(t.date, todayKey));
 }

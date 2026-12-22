@@ -7,12 +7,17 @@ import {
   avatarCode,
   averageGap,
   groupAuthors,
+  hasFreshAuthorHoldings,
   holdingChangeSummary,
+  isFreshDate,
+  isFreshHoldingChange,
+  isFreshQuote,
   money,
   pct,
   quoteStatus,
   shortChannel,
   shortDate,
+  todayEtDateKey,
   winRate,
 } from "./lib/sheet";
 
@@ -56,6 +61,10 @@ function groupByDate(rows: Quote[]): { dateLabel: string; dateKey: number; rows:
       ...group,
       rows: group.rows.sort((a, b) => a.ticker.localeCompare(b.ticker)),
     }));
+}
+
+function FreshDot() {
+  return <span className="fresh-dot" aria-label="最近3天更新" />;
 }
 
 export default function App() {
@@ -179,10 +188,56 @@ export default function App() {
     [authorGroups, activeTab],
   );
 
+  const todayKey = useMemo(() => todayEtDateKey(data?.syncedAt ?? new Date()), [data]);
+
+  const freshTabs = useMemo(() => {
+    const set = new Set<string>();
+    if (!data) return set;
+    if (data.discordQuotes.some((q) => isFreshQuote(q, todayKey))) {
+      set.add("Discord");
+    }
+    for (const g of authorGroups) {
+      const hasFreshQ = g.rows.some((q) => isFreshQuote(q, todayKey));
+      const hasFreshH = hasFreshAuthorHoldings(
+        g.id,
+        data.holdingsBook[g.id] ?? [],
+        data.snapshots,
+        data.trades,
+        todayKey,
+      );
+      if (hasFreshQ || hasFreshH) {
+        set.add(g.id);
+      }
+    }
+    return set;
+  }, [data, authorGroups, todayKey]);
+
+  const freshChannels = useMemo(() => {
+    const set = new Set<string>();
+    if (!data) return set;
+    for (const q of data.discordQuotes) {
+      if (isFreshQuote(q, todayKey)) {
+        set.add(shortChannel(q.channel));
+      }
+    }
+    return set;
+  }, [data, todayKey]);
+
   const activeHoldings: Holding[] = useMemo(() => {
     if (!data || activeTab === "Discord") return [];
     return data.holdingsBook[activeTab] ?? [];
   }, [data, activeTab]);
+
+  const activeHoldingsHasFresh = useMemo(() => {
+    if (!data || activeTab === "Discord") return false;
+    return hasFreshAuthorHoldings(
+      activeTab,
+      activeHoldings,
+      data.snapshots,
+      data.trades,
+      todayKey,
+    );
+  }, [data, activeTab, activeHoldings, todayKey]);
 
   const bloggerFiltered = useMemo(() => {
     if (!activeAuthorGroup) return [];
@@ -222,7 +277,10 @@ export default function App() {
         >
           <div className="avatar">{avatarCode(q.ticker)}</div>
           <div className="quote-main">
-            <div className="quote-ticker">{q.ticker}</div>
+            <div className="quote-ticker">
+              <span>{q.ticker}</span>
+              {isFreshQuote(q, todayKey) && <FreshDot />}
+            </div>
             <div className="quote-sub">{subtitle}</div>
           </div>
           <div className="quote-right">
@@ -358,7 +416,10 @@ export default function App() {
                   className="month-row"
                   onClick={() => setSearch(pick.ticker)}
                 >
-                  <span className="month-ticker">{pick.ticker}</span>
+                  <span className="month-ticker">
+                    <span>{pick.ticker}</span>
+                    {(isFreshDate(pick.date, todayKey) || isFreshDate(pick.latestDate, todayKey)) && <FreshDot />}
+                  </span>
                   <span className="month-price">{"$" + money(pick.buy)}</span>
                   <span className="month-votes">{pick.votes}</span>
                 </button>
@@ -472,7 +533,8 @@ export default function App() {
               if (settingsOpen) setSettingsOpen(false);
             }}
           >
-            {tab}
+            <span>{tab}</span>
+            {freshTabs.has(tab) && <FreshDot />}
           </button>
         ))}
       </nav>
@@ -509,7 +571,8 @@ export default function App() {
                 className={`pill-btn${channelFilter === ch ? " active" : ""}`}
                 onClick={() => setChannelFilter(ch)}
               >
-                {ch}
+                <span>{ch}</span>
+                {freshChannels.has(ch) && <FreshDot />}
               </button>
             ))}
           </div>
@@ -568,7 +631,10 @@ export default function App() {
                 className="holdings-toggle"
                 onClick={() => setHoldingsOpen((v) => !v)}
               >
-                <span>持仓</span>
+                <span className="holdings-label">
+                  <span>持仓</span>
+                  {activeHoldingsHasFresh && <FreshDot />}
+                </span>
                 <span className="holdings-count">
                   {activeHoldings.length} {holdingsOpen ? "⌄" : "›"}
                 </span>
@@ -608,6 +674,7 @@ export default function App() {
                                 {isOpen ? "⌄" : "›"}
                               </span>
                               <span className="holding-sym-text">{h.ticker}</span>
+                              {isFreshHoldingChange(h, data?.snapshots ?? [], data?.trades ?? [], todayKey) && <FreshDot />}
                             </span>
                             <span className="holding-num">
                               {h.shares != null ? h.shares.toLocaleString("en-US") : "—"}

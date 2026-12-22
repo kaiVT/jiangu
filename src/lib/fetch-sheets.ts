@@ -27,9 +27,10 @@ export type LiveSheetData = {
   warnings: string[];
 };
 
-function gvizUrl(sheetId: string, query: string, bust?: number): string {
-  const suffix = bust ? `&_=${bust}` : "";
-  return `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&${query}${suffix}`;
+function gvizUrl(sheetId: string, query: string): string {
+  // Note: Google Sheets GViz returns empty CSV if unknown query params like &_=... are appended;
+  // GViz already sends Cache-Control: no-cache, no-store, and we pass { cache: "no-store" }.
+  return `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&headers=1&${query}`;
 }
 
 async function fetchCsv(url: string, label: string, warnings: string[]): Promise<string> {
@@ -47,30 +48,29 @@ async function fetchCsv(url: string, label: string, warnings: string[]): Promise
   }
 }
 
-export async function fetchAllLiveSheets(forceBust = false): Promise<LiveSheetData> {
-  const bust = forceBust ? Date.now() : undefined;
-  const warnings: string[] = [];
+export async function fetchAllLiveSheets(_forceBust = false): Promise<LiveSheetData> {
+    const warnings: string[] = [];
 
   const [discordCsv, bloggerCsv, snapshotsCsv, tradesCsv, ...holdingCsvs] = await Promise.all([
     fetchCsv(
-      gvizUrl(DISCORD_SHEET_ID, `sheet=${encodeURIComponent(DISCORD_TAB_NAME)}`, bust),
+      gvizUrl(DISCORD_SHEET_ID, `sheet=${encodeURIComponent(DISCORD_TAB_NAME)}`),
       "Discord推荐表",
       warnings,
     ),
-    fetchCsv(gvizUrl(BLOGGER_SHEET_ID, "gid=0", bust), "博主推荐表", warnings),
+    fetchCsv(gvizUrl(BLOGGER_SHEET_ID, "gid=0"), "博主推荐表", warnings),
     fetchCsv(
-      gvizUrl(BLOGGER_SHEET_ID, `sheet=${encodeURIComponent("快照历史")}`, bust),
+      gvizUrl(BLOGGER_SHEET_ID, `sheet=${encodeURIComponent("快照历史")}`),
       "快照历史",
       warnings,
     ),
     fetchCsv(
-      gvizUrl(BLOGGER_SHEET_ID, `sheet=${encodeURIComponent("买卖记录")}`, bust),
+      gvizUrl(BLOGGER_SHEET_ID, `sheet=${encodeURIComponent("买卖记录")}`),
       "买卖记录",
       warnings,
     ),
     ...HOLDING_SHEETS.map((s) =>
       fetchCsv(
-        gvizUrl(BLOGGER_SHEET_ID, `sheet=${encodeURIComponent(s.tab)}`, bust),
+        gvizUrl(BLOGGER_SHEET_ID, `sheet=${encodeURIComponent(s.tab)}`),
         s.tab,
         warnings,
       ),
