@@ -43,10 +43,29 @@ export function isBannedTicker(value: string): boolean {
 const EXCLUDED_DIRECTION_RE =
   /(卖出|做空|看空|看淡|观望|减仓|清仓|平仓|止损离场|sell|short|hold|watch|avoid)/i;
 
+const SELL_TERM =
+  "(?:卖出|卖掉|卖了|做空|看空|看淡|观望|减仓|清仓|平仓|止盈|止损离场)";
+const NEGATION =
+  "(?:(?<![要建会能])不(?:建议|推荐|要|用|必|需要|宜|应该|应|会|打算|考虑|急着|急于|想|能)|(?<!不[得能可会要])不(?=卖|做空|看空|减|清|平)|(?<![特分个级类区])别|无需|暂无|没必要|没有必要|没有|没打算|尚未|未(?=卖|减|清|平|做))";
+const NEGATION_FILLER = "(?:任何|急着|急于|现在|目前|此时|立即|立刻|马上|轻易|盲目|恐慌|大幅|全部|再|去|在这里|在此)*";
+
+/** "不建议清仓", "不要卖出或做空", "清仓不需要": the sell word is negated, so it is not a sell call. */
+const NEGATED_SELL_RE = new RegExp(
+  `${NEGATION}${NEGATION_FILLER}${SELL_TERM}(?:(?:或者?|、|和|及|也?${NEGATION})${NEGATION_FILLER}${SELL_TERM})*` +
+    `|${SELL_TERM}(?:不需要|没必要|没有必要)(?=$|[，,。；;！!）)\\s])` +
+    `|\\b(?:do not|don'?t|not|never|no need to)\\s+(?:sell|short)\\b(?:\\s+or\\s+(?:sell|short)\\b)?`,
+  "gi",
+);
+
+/** Remove negated sell wording before looking for real sell wording. */
+function withoutNegatedSell(text: string): string {
+  return text.replace(NEGATED_SELL_RE, "");
+}
+
 export function isBuyDirection(direction: string): boolean {
   const text = direction.trim();
   if (!text) return true;
-  return !EXCLUDED_DIRECTION_RE.test(text);
+  return !EXCLUDED_DIRECTION_RE.test(withoutNegatedSell(text));
 }
 
 export type Zone = "买入" | "等待";
@@ -686,7 +705,7 @@ const NON_BUY_ACTION_RE =
   /(减仓|清仓|卖出|平仓|止盈|止损|做空|看空|sell|reduce|exit|close|short)/i;
 
 export function isNonBuyText(text: string): boolean {
-  return Boolean(text && NON_BUY_ACTION_RE.test(text));
+  return Boolean(text && NON_BUY_ACTION_RE.test(withoutNegatedSell(text)));
 }
 
 // ---- Main-view text cleaning -------------------------------------------------
@@ -717,7 +736,7 @@ function dropInternalParens(text: string): string {
         .slice(1, -1)
         .split(/[；;]/)
         .filter((part) => {
-          if (SELL_WORD_RE.test(part) || BANNED_WORD_RE.test(part)) return false;
+          if (SELL_WORD_RE.test(withoutNegatedSell(part)) || BANNED_WORD_RE.test(part)) return false;
           return !INTERNAL_RE.test(/^\s*拆股后/.test(part) ? part.replace("拆股后", "") : part);
         });
       return kept.length ? `（${kept.join("；").trim()}）` : "";
@@ -727,10 +746,12 @@ function dropInternalParens(text: string): string {
 
 /** "350-370就卖出" is a price plan the blogger gives viewers; only trades already made are sell records. */
 function isPricePlan(piece: string): boolean {
+  if (/(减仓|清仓|平仓|我(今天|昨天|已经|刚)|已卖|卖了?\s*\d)/.test(piece)) return false;
+  // "上到350以上，就可以考虑止盈卖出了": the price sits in the clause before.
+  if (/(可以|考虑|就开始)[^，。]{0,8}(卖|止盈)/.test(piece)) return true;
   return (
     /\d{2,}/.test(piece) &&
-    /(就|可以|考虑|分批|^\s*\d+\s*[-–—到]\s*\d+\s*)[^，。]{0,8}卖(出|了)/.test(piece) &&
-    !/(减仓|清仓|平仓|止盈|我(今天|昨天|已经|刚)|已卖|卖了?\s*\d)/.test(piece)
+    /(就|可以|考虑|分批|^\s*\d+\s*[-–—到]\s*\d+\s*)[^，。]{0,8}卖(出|了)/.test(piece)
   );
 }
 
@@ -740,7 +761,7 @@ function dropClauses(text: string): string {
   let out = "";
   let gap = false;
   for (const piece of pieces) {
-    if (BANNED_WORD_RE.test(piece) || (SELL_WORD_RE.test(piece) && !isPricePlan(piece))) {
+    if (BANNED_WORD_RE.test(piece) || (SELL_WORD_RE.test(withoutNegatedSell(piece)) && !isPricePlan(piece))) {
       gap = true;
       continue;
     }
@@ -838,8 +859,11 @@ function cleanDiscordLog(original: string): string {
 /** Buy plan, reason or key level that the sheet noted without quotation marks. */
 const PLAN_RE = /(买|加仓|补仓|建仓|开仓|入场|参与|挂单|支撑|止损|防守|目标|回调|再加|入場|買|參與|目標|回調|\d\s*加|抄底|低吸)/;
 
+/** Why to buy, or a level that only appears in a plan. Worth showing even without a price or inside a trade log. */
+const REASON_RE = /(理由|因为|(?<!不)看好|逻辑|低估|估值|基本面|护城河|前景|支撑|支撐|止损|止損|目标|目標|下次加仓|再加|看涨|看漲)/;
+
 function unquotedPlan(raw: string): string {
-  if (/实盘记录|操作日志|副账户|主账户|IBKR/.test(raw)) return "";
+  const isTradeLog = /实盘记录|操作日志|副账户|主账户|IBKR/.test(raw);
   const text = raw
     .replace(/[（(][^（）()]*(?:财经观察站|风筝议会|美股交易室)[^（）()]*[）)]/g, "：")
     .replace(/在?(?:财经观察站|风筝议会|美股交易室)\s*\/\s*[^\s，,：:]+/g, "：")
@@ -851,8 +875,11 @@ function unquotedPlan(raw: string): string {
     )
     .replace(/^[\s、,，：:]+/, "")
     .replace(/：\s*(?:实盘)?[：:]?\s*/g, "：");
-  const kept = (text.match(/[^，,。；;]+[，,。；;]*/g) ?? []).filter((part) => !PLAN_AUDIT_RE.test(part));
-  if (!/\d/.test(kept.join("")) || !PLAN_RE.test(kept.join(""))) return "";
+  const kept = (text.match(/[^，,。；;]+[，,。；;]*/g) ?? []).filter(
+    (part) => !PLAN_AUDIT_RE.test(part) && (!isTradeLog || REASON_RE.test(part)),
+  );
+  const body = kept.join("");
+  if (!REASON_RE.test(body) && !(/\d/.test(body) && PLAN_RE.test(body))) return "";
   return dropClauses(kept.join("")).replace(/[，,、；;\s]+$/, "").replace(/,/g, "，").replace(/\(/g, "（").replace(/\)/g, "）");
 }
 
