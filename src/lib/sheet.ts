@@ -682,20 +682,75 @@ export function parseTradesCsv(raw: string): Trade[] {
   return trades.sort((a, b) => b.dateKey - a.dateKey || a.ticker.localeCompare(b.ticker));
 }
 
+const NON_BUY_ACTION_RE =
+  /(减仓|清仓|卖出|平仓|止盈|止损|做空|看空|sell|reduce|exit|close|short)/i;
+
+export function isNonBuyText(text: string): boolean {
+  return Boolean(text && NON_BUY_ACTION_RE.test(text));
+}
+
+export function cleanDisplayNote(raw: string): { summary: string; hasRaw: boolean } {
+  const original = (raw || "").trim();
+  if (!original) return { summary: "", hasRaw: false };
+
+  // Strip bare URLs (especially Google Drive links)
+  const withoutUrls = original
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/drive\.google\.com\S*/gi, "");
+
+  // Split by newlines / pipes / semicolons and drop crawler/audit/internal estimation chunks
+  const rawParts = withoutUrls
+    .split(/[\r\n|；;]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  const AUDIT_RE =
+    /(现价\s*[:：]|Yahoo|Google\s*Finance|CNBC|共\s*\d+\s*条记录|抓取|收盘价|屏幕截图|Chat\s*History|表内无现价|第\d+列=|浮盈[÷/]股数|视频中现价|推算|证据截图|快照对比|原始截图|只含短线账户|于\s*\d{4}[-/]\d{1,2}[-/]\d{1,2}|已同步|自动更新)/i;
+
+  const cleanParts: string[] = [];
+  for (const part of rawParts) {
+    if (AUDIT_RE.test(part)) continue;
+    // Strip leading log timestamp + username prefixes like "2026-12-22 14:30 @foo:" or "[12/22] user:"
+    const stripped = part
+      .replace(/^\[?\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?\]?\s*/g, "")
+      .replace(/^@?[\w.-]{2,24}\s*[:：]\s*/g, "")
+      .trim();
+    if (!stripped || AUDIT_RE.test(stripped)) continue;
+    if (!cleanParts.includes(stripped)) cleanParts.push(stripped);
+  }
+
+  let summary = cleanParts.join("；").replace(/\s{2,}/g, " ").trim();
+  if (summary.length > 140) {
+    summary = `${summary.slice(0, 138).trim()}…`;
+  }
+  const hasRaw = original !== summary;
+  return { summary, hasRaw };
+}
+
 export function holdingChangeSummary(
   holding: Holding,
   snapshots: SnapshotRow[],
   trades: Trade[],
 ): { text: string; active: boolean; date: string } {
-  const matchedTrades = trades.filter(
-    (t) => t.author === holding.author && t.ticker.toUpperCase() === holding.ticker.toUpperCase(),
-  );
+  const matchedTrades = trades.filter((t) => {
+    if (t.author !== holding.author || t.ticker.toUpperCase() !== holding.ticker.toUpperCase()) {
+      return false;
+    }
+    // Filter out non-buy actions (减仓/清仓/卖出) from main holdings view
+    if (isNonBuyText(t.action)) return false;
+    if (t.afterQty != null && t.afterQty <= 0) return false;
+    // Guard against contradictory trade vs current holding share count
+    if (holding.shares != null && t.afterQty != null && Math.abs(t.afterQty - holding.shares) > 0.5) {
+      return false;
+    }
+    return true;
+  });
   if (matchedTrades.length > 0) {
     const t = matchedTrades[0];
     const parts: string[] = [];
-    const action = t.action || "变动";
+    const action = t.action || "买入";
     const qtyPart = t.delta != null ? ` ${Math.abs(t.delta)}股` : "";
-    const pricePart = t.price != null ? ` @ ${money(t.price)}` : "";
+    const pricePart = t.price != null ? ` @ ${formatTickerPrice(t.price, holding.ticker)}` : "";
     parts.push(`${action}${qtyPart}${pricePart}`);
     const detail: string[] = [];
     if (t.beforeQty != null && t.afterQty != null) {
@@ -708,7 +763,7 @@ export function holdingChangeSummary(
     const datePart = t.date ? ` · ${shortDate(t.date)}` : "";
     return { text: `${parts.join(" ")}${datePart}`, active: true, date: t.date };
   }
-  if (holding.change) {
+  if (holding.change && !isNonBuyText(holding.change)) {
     const datePart = holding.changeDate ? ` · ${shortDate(holding.changeDate)}` : "";
     return { text: `${holding.change}${datePart}`, active: !holding.change.includes("无变化"), date: holding.changeDate || holding.date };
   }
@@ -844,7 +899,7 @@ export function hasFreshAuthorHoldings(
   if (holdings.some((h) => isFreshHoldingChange(h, snapshots, trades, todayKey))) {
     return true;
   }
-  return trades.some((t) => t.author === authorId && isFreshDate(t.date, todayKey));
+  return trades.some((t) => t.author === authorId && !isNonBuyText(t.action) && isFreshDate(t.date, todayKey));
 }
 
 export function currencySymbol(ticker: string): string {

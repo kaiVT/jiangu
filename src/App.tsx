@@ -5,13 +5,16 @@ import {
   type Holding,
   type Quote,
   averageGap,
+  cleanDisplayNote,
   formatTickerPrice,
   groupAuthors,
   hasFreshAuthorHoldings,
   holdingChangeSummary,
+  isBannedTicker,
   isFreshDate,
   isFreshHoldingChange,
   isFreshQuote,
+  isNonBuyText,
   pct,
   quoteStatus,
   shortChannel,
@@ -20,16 +23,28 @@ import {
   winRate,
 } from "./lib/sheet";
 
-type Theme = "light" | "dark" | "paper";
+type ThemePref = "system" | "light" | "dark" | "paper";
+type ResolvedTheme = "light" | "dark" | "paper";
 type DiscordStatusFilter = "all" | "buy" | "wait";
 type BloggerStatusFilter = "all" | "buy" | "wait";
 
-const THEME_KEY = "jiangu_theme_v1";
+const THEME_KEY = "jiangu_theme_v2";
 const DEFAULT_TAB_KEY = "jiangu_default_tab_v1";
+const HOT_TAB = "本月热门";
 
-function loadTheme(): Theme {
+function loadThemePref(): ThemePref {
   const saved = localStorage.getItem(THEME_KEY);
-  if (saved === "light" || saved === "dark" || saved === "paper") return saved;
+  if (saved === "system" || saved === "light" || saved === "dark" || saved === "paper") {
+    return saved;
+  }
+  return "system";
+}
+
+function resolveTheme(pref: ThemePref): ResolvedTheme {
+  if (pref !== "system") return pref;
+  if (typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)").matches) {
+    return "dark";
+  }
   return "light";
 }
 
@@ -77,12 +92,12 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [theme, setTheme] = useState<Theme>(loadTheme);
+  const [themePref, setThemePref] = useState<ThemePref>(loadThemePref);
   const [defaultTab, setDefaultTab] = useState<string>(loadDefaultTab);
   const [activeTab, setActiveTab] = useState<string>(loadDefaultTab);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [monthOpen, setMonthOpen] = useState(false);
+  const [hotFocusTicker, setHotFocusTicker] = useState<string | null>(null);
 
   const [search, setSearch] = useState("");
   const [channelFilter, setChannelFilter] = useState("all");
@@ -94,11 +109,51 @@ export default function App() {
   const [expandedHoldingId, setExpandedHoldingId] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const hotScrollRef = useRef<number>(0);
+  const settingsTouchStartY = useRef<number | null>(null);
+  const settingsHistoryPushed = useRef<boolean>(false);
 
+  // Sync theme with system preference when set to "system"
   useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
-    localStorage.setItem(THEME_KEY, theme);
-  }, [theme]);
+    const apply = () => {
+      document.documentElement.setAttribute("data-theme", resolveTheme(themePref));
+    };
+    apply();
+    localStorage.setItem(THEME_KEY, themePref);
+    if (themePref !== "system" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const listener = () => apply();
+    mq.addEventListener("change", listener);
+    return () => mq.removeEventListener("change", listener);
+  }, [themePref]);
+
+  // Lock background scroll and bind browser/iOS back gesture while Settings Sheet is open
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    if (!settingsHistoryPushed.current) {
+      window.history.pushState({ jianguSettings: true }, "");
+      settingsHistoryPushed.current = true;
+    }
+    const onPopState = () => {
+      settingsHistoryPushed.current = false;
+      setSettingsOpen(false);
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("popstate", onPopState);
+    };
+  }, [settingsOpen]);
+
+  const closeSettings = useCallback(() => {
+    setSettingsOpen(false);
+    if (settingsHistoryPushed.current) {
+      settingsHistoryPushed.current = false;
+      window.history.back();
+    }
+  }, []);
 
   useEffect(() => {
     if (searchOpen) {
@@ -130,13 +185,28 @@ export default function App() {
     void loadData(false);
   }, [loadData]);
 
-  const authorGroups = useMemo(() => {
+  // Guard: enforce buy-only & no META/SOXX across quotes
+  const cleanDiscordQuotes = useMemo(() => {
     if (!data) return [];
-    return groupAuthors(data.bloggerQuotes, data.holdingsBook);
+    return data.discordQuotes.filter(
+      (q) => !isBannedTicker(q.ticker) && !isNonBuyText(q.direction),
+    );
   }, [data]);
 
+  const cleanBloggerQuotes = useMemo(() => {
+    if (!data) return [];
+    return data.bloggerQuotes.filter(
+      (q) => !isBannedTicker(q.ticker) && !isNonBuyText(q.direction),
+    );
+  }, [data]);
+
+  const authorGroups = useMemo(() => {
+    if (!data) return [];
+    return groupAuthors(cleanBloggerQuotes, data.holdingsBook);
+  }, [data, cleanBloggerQuotes]);
+
   const tabIds = useMemo(() => {
-    return ["Discord", ...authorGroups.map((g) => g.id)];
+    return ["Discord", HOT_TAB, ...authorGroups.map((g) => g.id)];
   }, [authorGroups]);
 
   useEffect(() => {
@@ -147,17 +217,27 @@ export default function App() {
 
   const todayKey = useMemo(() => todayEtDateKey(data?.syncedAt ?? new Date()), [data]);
 
+  const monthlyPicks = useMemo(() => {
+    if (!data) return [];
+    return data.discordPicks
+      .filter((p) => !isBannedTicker(p.ticker))
+      .sort((a, b) => b.votes - a.votes || b.dateKey - a.dateKey || a.ticker.localeCompare(b.ticker));
+  }, [data]);
+
   const freshTabs = useMemo(() => {
     const set = new Set<string>();
     if (!data) return set;
-    if (data.discordQuotes.some((q) => isFreshQuote(q, todayKey))) {
+    if (cleanDiscordQuotes.some((q) => isFreshQuote(q, todayKey))) {
       set.add("Discord");
+    }
+    if (monthlyPicks.some((p) => isFreshDate(p.date, todayKey) || isFreshDate(p.latestDate, todayKey))) {
+      set.add(HOT_TAB);
     }
     for (const g of authorGroups) {
       const hasFreshQ = g.rows.some((q) => isFreshQuote(q, todayKey));
       const hasFreshH = hasFreshAuthorHoldings(
         g.id,
-        data.holdingsBook[g.id] ?? [],
+        (data.holdingsBook[g.id] ?? []).filter((h) => !isBannedTicker(h.ticker) && (h.shares == null || h.shares > 0)),
         data.snapshots,
         data.trades,
         todayKey,
@@ -167,67 +247,67 @@ export default function App() {
       }
     }
     return set;
-  }, [data, authorGroups, todayKey]);
-
-  const monthlyPicks = useMemo(() => {
-    if (!data) return [];
-    return [...data.discordPicks]
-      .sort((a, b) => b.votes - a.votes || b.dateKey - a.dateKey || a.ticker.localeCompare(b.ticker))
-      .slice(0, 12);
-  }, [data]);
+  }, [data, cleanDiscordQuotes, monthlyPicks, authorGroups, todayKey]);
 
   const channels = useMemo(() => {
-    if (!data) return [];
     const counts = new Map<string, number>();
-    for (const q of data.discordQuotes) {
+    for (const q of cleanDiscordQuotes) {
       const sc = shortChannel(q.channel);
       counts.set(sc, (counts.get(sc) ?? 0) + 1);
     }
     return [...counts.entries()]
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "zh"))
       .map(([name]) => name);
-  }, [data]);
+  }, [cleanDiscordQuotes]);
 
   const freshChannels = useMemo(() => {
     const set = new Set<string>();
-    if (!data) return set;
-    for (const q of data.discordQuotes) {
+    for (const q of cleanDiscordQuotes) {
       if (isFreshQuote(q, todayKey)) {
         set.add(shortChannel(q.channel));
       }
     }
     return set;
-  }, [data, todayKey]);
+  }, [cleanDiscordQuotes, todayKey]);
 
   const searchQuery = search.trim().toLowerCase();
+  const isSearchMode = searchOpen || Boolean(searchQuery);
+
   const searchResults = useMemo(() => {
-    if (!data || !searchQuery) return [];
-    const all = [...data.discordQuotes, ...data.bloggerQuotes];
+    if (!searchQuery) return [];
+    const all = [...cleanDiscordQuotes, ...cleanBloggerQuotes];
     return all
       .filter((q) => {
         const hay = `${q.ticker} ${q.name} ${q.author} ${q.channel} ${shortChannel(q.channel)} ${q.direction} ${q.note}`.toLowerCase();
         return hay.includes(searchQuery);
       })
       .sort((a, b) => b.dateKey - a.dateKey || a.ticker.localeCompare(b.ticker));
-  }, [data, searchQuery]);
+  }, [cleanDiscordQuotes, cleanBloggerQuotes, searchQuery]);
+
+  const hotFocusQuotes = useMemo(() => {
+    if (!hotFocusTicker) return [];
+    const upper = hotFocusTicker.toUpperCase();
+    return [...cleanDiscordQuotes, ...cleanBloggerQuotes]
+      .filter((q) => q.ticker.toUpperCase() === upper)
+      .sort((a, b) => b.dateKey - a.dateKey);
+  }, [hotFocusTicker, cleanDiscordQuotes, cleanBloggerQuotes]);
 
   const discordFiltered = useMemo(() => {
-    if (!data) return [];
-    return data.discordQuotes.filter((q) => {
+    return cleanDiscordQuotes.filter((q) => {
       if (channelFilter !== "all" && shortChannel(q.channel) !== channelFilter) return false;
       if (discordStatus === "buy" && q.tone !== "buy" && q.tone !== "strong") return false;
       if (discordStatus === "wait" && q.tone !== "wait") return false;
       return true;
     });
-  }, [data, channelFilter, discordStatus]);
+  }, [cleanDiscordQuotes, channelFilter, discordStatus]);
 
   const discordBuyCount = useMemo(
-    () => (data ? data.discordQuotes.filter((q) => q.tone === "buy" || q.tone === "strong").length : 0),
-    [data],
+    () => cleanDiscordQuotes.filter((q) => q.tone === "buy" || q.tone === "strong").length,
+    [cleanDiscordQuotes],
   );
   const discordWinRate = useMemo(
-    () => (data ? Math.round(winRate(data.discordQuotes) * 100) : 0),
-    [data],
+    () => Math.round(winRate(cleanDiscordQuotes) * 100),
+    [cleanDiscordQuotes],
   );
 
   const activeAuthorGroup = useMemo(
@@ -236,12 +316,14 @@ export default function App() {
   );
 
   const activeHoldings: Holding[] = useMemo(() => {
-    if (!data || activeTab === "Discord") return [];
-    return data.holdingsBook[activeTab] ?? [];
+    if (!data || activeTab === "Discord" || activeTab === HOT_TAB) return [];
+    return (data.holdingsBook[activeTab] ?? []).filter(
+      (h) => !isBannedTicker(h.ticker) && (h.shares == null || h.shares > 0),
+    );
   }, [data, activeTab]);
 
   const activeHoldingsHasFresh = useMemo(() => {
-    if (!data || activeTab === "Discord") return false;
+    if (!data || activeTab === "Discord" || activeTab === HOT_TAB) return false;
     return hasFreshAuthorHoldings(
       activeTab,
       activeHoldings,
@@ -260,13 +342,13 @@ export default function App() {
     });
   }, [activeAuthorGroup, bloggerStatus]);
 
-  const renderQuoteRow = (q: Quote, isSearchMode: boolean) => {
+  const renderQuoteRow = (q: Quote, showSourceInSub: boolean) => {
     const expanded = expandedQuoteId === q.id;
     const status = quoteStatus(q);
     const isDiscord = !q.author;
     const ch = isDiscord && q.channel ? shortChannel(q.channel) : "";
     const parts: string[] = [];
-    if (isSearchMode) {
+    if (showSourceInSub) {
       if (isDiscord) {
         parts.push("Discord");
         if (ch) parts.push(ch);
@@ -284,13 +366,18 @@ export default function App() {
     }
     const subtitle = parts.join(" · ");
 
+    // #6: Clear unambiguous price labels — always show target buy price (q.buy), never historical q.latest
     const subPrice = isDiscord
-      ? q.latest != null && q.buy != null && Math.abs(q.latest - q.buy) > 0.001
-        ? `最新 ${formatTickerPrice(q.latest, q.ticker)}`
+      ? q.buy != null && Math.abs(q.buy - q.spot) > 0.001
+        ? `买点 ${formatTickerPrice(q.buy, q.ticker)}`
         : ""
       : q.add != null
         ? `加仓 ${formatTickerPrice(q.add, q.ticker)}`
-        : "";
+        : q.buy != null && Math.abs(q.buy - q.spot) > 0.001
+          ? `买点 ${formatTickerPrice(q.buy, q.ticker)}`
+          : "";
+
+    const { summary: cleanNote, hasRaw } = cleanDisplayNote(q.note);
 
     return (
       <div key={q.id} className="quote-item">
@@ -315,31 +402,74 @@ export default function App() {
 
         {expanded && (
           <div className="quote-detail">
-            <div className="detail-meta">
-              {q.buy != null && <span>{`开仓 ${formatTickerPrice(q.buy, q.ticker)}`}</span>}
-              {q.add != null && <span>{`加仓 ${formatTickerPrice(q.add, q.ticker)}`}</span>}
-              <span>涨跌 {pct(q.gap)}</span>
-              {isDiscord && ch && <span>{ch}</span>}
-              {q.latestWho && <span>最新 {q.latestWho}</span>}
+            <div className="detail-kv-grid">
+              <div className="detail-kv">
+                <span className="detail-k">现价</span>
+                <span className="detail-v">{formatTickerPrice(q.spot, q.ticker)}</span>
+              </div>
+              {q.buy != null && (
+                <div className="detail-kv">
+                  <span className="detail-k">目标买点</span>
+                  <span className="detail-v">{formatTickerPrice(q.buy, q.ticker)}</span>
+                </div>
+              )}
+              {isDiscord && q.latest != null && (q.buy == null || Math.abs(q.latest - q.buy) > 0.001) && (
+                <div className="detail-kv">
+                  <span className="detail-k">最新买入价</span>
+                  <span className="detail-v">{formatTickerPrice(q.latest, q.ticker)}</span>
+                </div>
+              )}
+              {q.add != null && (
+                <div className="detail-kv">
+                  <span className="detail-k">加仓价</span>
+                  <span className="detail-v">{formatTickerPrice(q.add, q.ticker)}</span>
+                </div>
+              )}
+              <div className="detail-kv">
+                <span className="detail-k">涨跌</span>
+                <span className="detail-v">{pct(q.gap)}</span>
+              </div>
+              {isDiscord && ch && (
+                <div className="detail-kv">
+                  <span className="detail-k">来源频道</span>
+                  <span className="detail-v">{ch}</span>
+                </div>
+              )}
+              {q.latestWho && (
+                <div className="detail-kv">
+                  <span className="detail-k">最近提及</span>
+                  <span className="detail-v">{q.latestWho}</span>
+                </div>
+              )}
             </div>
-            {q.note && <div className="detail-note">{q.note}</div>}
-            {q.href && (
-              <a
-                className="detail-link"
-                href={q.href}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                {q.hrefLabel} ↗
-              </a>
-            )}
+
+            {cleanNote && <div className="detail-note">{cleanNote}</div>}
+
+            <div className="detail-footer">
+              {q.href && !q.href.includes("drive.google.com") && (
+                <a
+                  className="detail-link"
+                  href={q.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  {q.hrefLabel} ↗
+                </a>
+              )}
+              {hasRaw && q.note && (
+                <details className="raw-details">
+                  <summary>原始记录</summary>
+                  <div className="raw-body">{q.note}</div>
+                </details>
+              )}
+            </div>
           </div>
         )}
       </div>
     );
   };
 
-  const renderDateGroups = (rows: Quote[], isSearchMode: boolean) => {
+  const renderDateGroups = (rows: Quote[], showSourceInSub: boolean) => {
     const groups = groupByDate(rows, todayKey);
     if (!groups.length) {
       return <div className="state-box">暂无符合条件的记录</div>;
@@ -349,7 +479,7 @@ export default function App() {
         {groups.map((g, idx) => (
           <div key={`${g.dateKey}-${g.dateLabel}`} className={`date-group${idx === 0 ? " first" : ""}`}>
             <div className="date-heading">{g.dateLabel}</div>
-            {g.rows.map((q) => renderQuoteRow(q, isSearchMode))}
+            {g.rows.map((q) => renderQuoteRow(q, showSourceInSub))}
           </div>
         ))}
       </>
@@ -383,7 +513,7 @@ export default function App() {
         <div className="top-actions">
           <button
             type="button"
-            className={`icon-btn${searchOpen || searchQuery ? " active" : ""}`}
+            className={`icon-btn${isSearchMode ? " active" : ""}`}
             aria-label="搜索"
             onClick={() => {
               setSearchOpen((v) => {
@@ -391,7 +521,6 @@ export default function App() {
                 if (!next) setSearch("");
                 return next;
               });
-              if (settingsOpen) setSettingsOpen(false);
             }}
           >
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
@@ -403,10 +532,7 @@ export default function App() {
             type="button"
             className={`icon-btn${settingsOpen ? " active" : ""}`}
             aria-label="设置"
-            onClick={() => {
-              setSettingsOpen((v) => !v);
-              if (searchOpen && !searchQuery) setSearchOpen(false);
-            }}
+            onClick={() => setSettingsOpen(true)}
           >
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
               <circle cx="12" cy="12" r="3" />
@@ -416,7 +542,7 @@ export default function App() {
         </div>
       </header>
 
-      {(searchOpen || searchQuery) && (
+      {isSearchMode && (
         <div className="search-bar-row">
           <div className="search-wrap">
             <svg
@@ -437,7 +563,7 @@ export default function App() {
               ref={searchInputRef}
               type="text"
               className="search-input"
-              placeholder="搜索代码、公司、博主或频道"
+              placeholder="全站搜索代码、公司、博主或频道"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -465,141 +591,124 @@ export default function App() {
         </div>
       )}
 
-      {settingsOpen && (
-        <section className="settings-panel">
-          <div className="settings-head">
-            <div className="settings-label">外观</div>
-            <button
-              type="button"
-              className="settings-refresh-btn"
-              disabled={refreshing}
-              onClick={() => void loadData(true)}
-            >
-              {refreshing ? "刷新中…" : "立即刷新数据"}
-            </button>
-          </div>
-          <div className="theme-grid">
-            {(
-              [
-                { id: "light", label: "浅色", bg: "#ffffff" },
-                { id: "dark", label: "深色", bg: "#101115" },
-                { id: "paper", label: "纸色", bg: "#f4efe4" },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                className={`theme-tile${theme === opt.id ? " active" : ""}`}
-                onClick={() => setTheme(opt.id)}
-              >
-                <div className="theme-preview" style={{ background: opt.bg }}>
-                  <span className="theme-preview-dot" />
-                  <span className="theme-preview-bar" />
-                </div>
-                <span>{opt.label}</span>
-              </button>
-            ))}
-          </div>
-
-          {monthlyPicks.length > 0 && (
-            <div className="settings-section">
-              <button
-                type="button"
-                className="month-header"
-                onClick={() => setMonthOpen((v) => !v)}
-              >
-                <span>今月推荐（按人数）</span>
-                <span className="month-toggle">{monthOpen ? "收起" : "展开"}</span>
-              </button>
-              {monthOpen && (
-                <div className="month-body">
-                  {monthlyPicks.slice(0, 8).map((pick) => (
-                    <button
-                      key={pick.ticker}
-                      type="button"
-                      className="month-row"
-                      onClick={() => {
-                        setSettingsOpen(false);
-                        setSearchOpen(true);
-                        setSearch(pick.ticker);
-                      }}
-                    >
-                      <span className="month-ticker">
-                        <span>{pick.ticker}</span>
-                        {(isFreshDate(pick.date, todayKey) || isFreshDate(pick.latestDate, todayKey)) && <FreshDot />}
-                      </span>
-                      <span className="month-price">{formatTickerPrice(pick.buy, pick.ticker)}</span>
-                      <span className="month-votes">{pick.votes}人</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-
-          <div className="settings-label" style={{ marginTop: 14 }}>默认打开</div>
-          <div className="default-tab-list">
+      {/* #5: Hide source tabs during search mode so there is zero conflict */}
+      {!isSearchMode && (
+        <div className="tabs-shell">
+          <nav className="tabs-row" aria-label="来源分类">
             {tabIds.map((tab) => (
               <button
                 key={tab}
                 type="button"
-                className={`default-tab-row${defaultTab === tab ? " active" : ""}`}
+                className={`tab-btn${activeTab === tab ? " active" : ""}`}
                 onClick={() => {
-                  handleSetDefaultTab(tab);
                   setActiveTab(tab);
-                  setSettingsOpen(false);
+                  setHotFocusTicker(null);
+                  setHoldingsOpen(false);
+                  setExpandedQuoteId(null);
+                  setExpandedHoldingId(null);
+                  setBloggerStatus("all");
                 }}
               >
                 <span>{tab}</span>
-                {defaultTab === tab && <span>✓</span>}
+                {freshTabs.has(tab) && <FreshDot />}
               </button>
             ))}
-          </div>
-        </section>
+          </nav>
+          <div className="tabs-fade" aria-hidden="true" />
+        </div>
       )}
-
-      <div className="tabs-shell">
-        <nav className="tabs-row" aria-label="来源分类">
-          {tabIds.map((tab) => (
-            <button
-              key={tab}
-              type="button"
-              className={`tab-btn${activeTab === tab ? " active" : ""}`}
-              onClick={() => {
-                setActiveTab(tab);
-                setHoldingsOpen(false);
-                setExpandedQuoteId(null);
-                setExpandedHoldingId(null);
-                setBloggerStatus("all");
-                if (settingsOpen) setSettingsOpen(false);
-              }}
-            >
-              <span>{tab}</span>
-              {freshTabs.has(tab) && <FreshDot />}
-            </button>
-          ))}
-        </nav>
-        <div className="tabs-fade" aria-hidden="true" />
-      </div>
 
       {error && <div className="error-banner">{error}</div>}
 
       {loading && !data ? (
         <div className="state-box">正在实时拉取 Google Sheet 数据…</div>
-      ) : searchQuery ? (
+      ) : isSearchMode ? (
         <main>
-          <div className="summary-row">
-            <div className="summary-left">
-              共找到 <b>{searchResults.length}</b> 条匹配记录
-            </div>
-          </div>
-          {renderDateGroups(searchResults, true)}
+          {searchQuery ? (
+            <>
+              <div className="summary-row">
+                <div className="summary-left">
+                  全站匹配 <b>{searchResults.length}</b> 条记录
+                </div>
+              </div>
+              {renderDateGroups(searchResults, true)}
+            </>
+          ) : (
+            <div className="state-box">输入股票代码、公司名或博主名开始全站搜索</div>
+          )}
+        </main>
+      ) : activeTab === HOT_TAB ? (
+        <main>
+          {hotFocusTicker ? (
+            <>
+              <div className="hot-back-bar">
+                <button
+                  type="button"
+                  className="hot-back-btn"
+                  onClick={() => {
+                    setHotFocusTicker(null);
+                    setTimeout(() => window.scrollTo(0, hotScrollRef.current), 0);
+                  }}
+                >
+                  ‹ 返回本月热门
+                </button>
+                <span className="hot-back-title">{hotFocusTicker}</span>
+              </div>
+              {renderDateGroups(hotFocusQuotes, true)}
+            </>
+          ) : (
+            <>
+              <div className="summary-row">
+                <div className="summary-left">
+                  按本月推荐人数排序 · 共 <b>{monthlyPicks.length}</b> 只买入标的
+                </div>
+              </div>
+              {monthlyPicks.length === 0 ? (
+                <div className="state-box">暂无本月热门数据</div>
+              ) : (
+                <div className="hot-list">
+                  {monthlyPicks.map((pick, idx) => {
+                    const isFresh =
+                      isFreshDate(pick.date, todayKey) || isFreshDate(pick.latestDate, todayKey);
+                    return (
+                      <button
+                        key={pick.id}
+                        type="button"
+                        className="hot-row"
+                        onClick={() => {
+                          hotScrollRef.current = window.scrollY;
+                          setHotFocusTicker(pick.ticker);
+                          window.scrollTo(0, 0);
+                        }}
+                      >
+                        <span className={`hot-rank${idx < 3 ? " top" : ""}`}>{idx + 1}</span>
+                        <div className="hot-main">
+                          <div className="quote-ticker">
+                            <span>{pick.ticker}</span>
+                            {isFresh && <FreshDot />}
+                          </div>
+                          <div className="quote-sub">
+                            {pick.name && pick.name !== pick.ticker ? `${pick.name} · ` : ""}
+                            买点 {formatTickerPrice(pick.buy, pick.ticker)}
+                          </div>
+                        </div>
+                        <div className="hot-right">
+                          <div className="hot-votes">{pick.votes}人</div>
+                          <div className="hot-spot">现价 {formatTickerPrice(pick.spot, pick.ticker)}</div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
         </main>
       ) : activeTab === "Discord" ? (
         <main>
           <div className="summary-row">
             <div className="summary-left">
-              <b>{discordBuyCount}</b> 条已到价 · 共 {data?.discordQuotes.length ?? 0} 条 · 胜率{" "}
+              <b>{discordBuyCount}</b> 条已到价 · 共 {cleanDiscordQuotes.length} 条 · 胜率{" "}
               {discordWinRate}%
             </div>
             <label className="channel-select-wrap" aria-label="筛选频道">
@@ -708,6 +817,9 @@ export default function App() {
                     );
                     const pnlClass =
                       h.pnlPct == null ? "" : h.pnlPct >= 0 ? "pos" : "neg";
+                    const cleanSaid = cleanDisplayNote(h.said);
+                    const cleanNote = cleanDisplayNote(h.note);
+                    const rawCombined = [h.said, h.note].filter(Boolean).join("\n");
                     return (
                       <div key={h.id} className="holding-item">
                         <button
@@ -750,34 +862,33 @@ export default function App() {
 
                         {isOpen && (
                           <div className="holding-detail">
-                            <div>
+                            <div className="holding-detail-kv">
                               <strong>{h.name}</strong>
                               {h.market != null && ` · 市值 ${formatTickerPrice(h.market, h.ticker)}`}
                               {h.weight != null && ` · 仓位 ${(h.weight * 100).toFixed(1)}%`}
-                              {h.estimated && " · 推算均价"}
                             </div>
-                            {h.said && <div className="detail-note">「{h.said}」</div>}
-                            {h.note && <div className="detail-note">{h.note}</div>}
-                            <div className="holding-links">
-                              {h.href && (
+                            {cleanSaid.summary && (
+                              <div className="detail-note">「{cleanSaid.summary}」</div>
+                            )}
+                            {cleanNote.summary && (
+                              <div className="detail-note">{cleanNote.summary}</div>
+                            )}
+                            <div className="detail-footer">
+                              {h.href && !h.href.includes("drive.google.com") && (
                                 <a
                                   className="detail-link"
                                   href={h.href}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                 >
-                                  视频{h.at ? ` (${h.at})` : ""} ↗
+                                  原视频{h.at ? ` (${h.at})` : ""} ↗
                                 </a>
                               )}
-                              {h.shotUrl && (
-                                <a
-                                  className="detail-link"
-                                  href={h.shotUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                >
-                                  {h.shotLabel || "证据截图"} ↗
-                                </a>
+                              {(cleanSaid.hasRaw || cleanNote.hasRaw) && rawCombined && (
+                                <details className="raw-details">
+                                  <summary>原始记录</summary>
+                                  <div className="raw-body">{rawCombined}</div>
+                                </details>
                               )}
                             </div>
                           </div>
@@ -830,6 +941,114 @@ export default function App() {
               <div className="state-box">暂无推荐或持仓数据</div>
             )}
         </main>
+      )}
+
+      {/* #1: Independent Modal Settings Sheet (zero home layout shift) */}
+      {settingsOpen && (
+        <div
+          className="settings-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="设置"
+          onClick={(e) => {
+            e.stopPropagation();
+            closeSettings();
+          }}
+        >
+          <div
+            className="settings-sheet"
+            onClick={(e) => e.stopPropagation()}
+            onTouchStart={(e) => {
+              settingsTouchStartY.current = e.touches[0]?.clientY ?? null;
+            }}
+            onTouchEnd={(e) => {
+              const startY = settingsTouchStartY.current;
+              const endY = e.changedTouches[0]?.clientY ?? null;
+              settingsTouchStartY.current = null;
+              if (startY != null && endY != null && endY - startY > 70) {
+                closeSettings();
+              }
+            }}
+          >
+            <div className="sheet-handle" />
+            <div className="sheet-header">
+              <h2 className="sheet-title">设置</h2>
+              <button
+                type="button"
+                className="sheet-close-btn"
+                aria-label="关闭设置"
+                onClick={closeSettings}
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="sheet-section">
+              <div className="settings-label">外观主题</div>
+              <div className="theme-grid-4">
+                {(
+                  [
+                    { id: "system", label: "跟随系统", bg: "linear-gradient(135deg, #ffffff 50%, #101115 50%)" },
+                    { id: "light", label: "浅色", bg: "#ffffff" },
+                    { id: "dark", label: "深色", bg: "#101115" },
+                    { id: "paper", label: "纸色", bg: "#f4efe4" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`theme-tile${themePref === opt.id ? " active" : ""}`}
+                    onClick={() => setThemePref(opt.id)}
+                  >
+                    <div className="theme-preview" style={{ background: opt.bg }}>
+                      <span className="theme-preview-dot" />
+                    </div>
+                    <span>{opt.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="sheet-row-item">
+              <label htmlFor="default-tab-select" className="sheet-row-label">
+                默认打开页面
+              </label>
+              <div className="channel-select-wrap">
+                <select
+                  id="default-tab-select"
+                  className="channel-select"
+                  value={defaultTab}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    handleSetDefaultTab(next);
+                    setActiveTab(next);
+                  }}
+                >
+                  {tabIds.map((tab) => (
+                    <option key={tab} value={tab}>
+                      {tab}
+                    </option>
+                  ))}
+                </select>
+                <svg className="select-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              </div>
+            </div>
+
+            <div className="sheet-row-item">
+              <span className="sheet-row-label">实时数据源</span>
+              <button
+                type="button"
+                className="settings-refresh-btn"
+                disabled={refreshing}
+                onClick={() => void loadData(true)}
+              >
+                {refreshing ? "刷新中…" : "立即刷新数据"}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       <footer className="footer-note">
