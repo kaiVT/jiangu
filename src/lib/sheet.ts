@@ -689,42 +689,158 @@ export function isNonBuyText(text: string): boolean {
   return Boolean(text && NON_BUY_ACTION_RE.test(text));
 }
 
-export function cleanDisplayNote(raw: string): { summary: string; hasRaw: boolean } {
-  const original = (raw || "").trim();
-  if (!original) return { summary: "", hasRaw: false };
+// ---- Main-view text cleaning -------------------------------------------------
+// The sheets mix real quotes with crawl logs, screenshot provenance and bookkeeping.
+// The main view only gets clean text; the untouched original stays under 「原始记录」.
 
-  // Strip bare URLs (especially Google Drive links)
-  const withoutUrls = original
+/** Tickers that must never be named in the main view. */
+const BANNED_WORD_RE = /(?<![A-Za-z])(META|SOXX)(?![A-Za-z])/i;
+
+/** Actual sell-side wording. A stop-loss inside a buy plan is not a sell record. */
+const SELL_WORD_RE =
+  /(减仓|清仓|平仓|平出|卖出|卖掉|卖半|卖了|止盈|清掉|清出|清完)/;
+
+/** Bookkeeping, crawl and screenshot wording. */
+const INTERNAL_RE =
+  /(现价|Yahoo|Google\s*(?:Finance|Sheet)|CNBC|条记录|抓取|收盘价|截图|画面|快照|Chat\s*History|表内|第\d+列|浮盈|推算|核算|证据|同步|自动更新|更新最新|不更新|未更新|不变|未变|未改|未计入|不计入|计入人数|原最低|最低价|最低档|新最低|未说明|未给价|无买入价|无具体价|无成本|不写|未写|不记|未记录|按\s*Kai|Kai|规则|不跟踪|已并入|并入|删除|汇率|折算|大概月份|日期为|估计|合并GOOG|未知推荐人|发布人|弱信号|仅期望|非成交|非站长|会员个人|限价单|限价|挂单\)|旧单|转述|原帖|调整为|拆股后|拆\s*\d|IBKR|记录时间|取\d|口径|回填|转写|误听|疑为|未核实|未报|留空|未填|未公布|取上沿|取区间|区间上沿|复核|次日视频确认)/i;
+
+/** Transcript glosses such as (=特斯拉) or (买) inserted while transcribing. */
+const GLOSS_RE = /\((?:=[^)]*|[^)]{1,2}|转写[^)]*|疑为[^)]*|[^)]*复核)\)/g;
+
+export type CleanNote = { summary: string; full: string; hasRaw: boolean };
+
+function dropInternalParens(text: string): string {
+  return text
+    .replace(/（[^（）]*）|\([^()]*\)/g, (m) =>
+      INTERNAL_RE.test(m) || SELL_WORD_RE.test(m) || BANNED_WORD_RE.test(m) ? "" : m,
+    )
+    .trim();
+}
+
+/** Drop clauses that name a banned ticker or a sell action, marking the gap with an ellipsis. */
+function dropClauses(text: string): string {
+  const pieces = text.match(/[^，,。！!？?；;…]+[，,。！!？?；;…]*/g) ?? [];
+  let out = "";
+  let gap = false;
+  for (const piece of pieces) {
+    if (BANNED_WORD_RE.test(piece) || SELL_WORD_RE.test(piece)) {
+      gap = true;
+      continue;
+    }
+    if (gap && out) out = `${out.replace(/[，,；;…]+$/, "")}…`;
+    gap = false;
+    out += piece;
+  }
+  return out.replace(/^[，,。！!？?；;…：:、\s]+/, "").replace(/[，,；;\s]+$/, "").trim();
+}
+
+function finishNote(original: string, full: string): CleanNote {
+  const text = full.replace(/\s{2,}/g, " ").trim();
+  const summary = text.length > 140 ? `${text.slice(0, 138).trim()}…` : text;
+  return { summary, full: text, hasRaw: Boolean(original) && original !== summary };
+}
+
+/** Blogger quote: keep the spoken words, drop timestamps, transcription remarks and provenance. */
+function cleanSpoken(original: string): string {
+  const text = original
     .replace(/https?:\/\/\S+/gi, "")
-    .replace(/drive\.google\.com\S*/gi, "");
+    .replace(/\[?\d{1,2}:\d{2}(?::\d{2})?\]?\s*[-–—~]\s*\[?\d{1,2}:\d{2}(?::\d{2})?\]?\s*[：:]?\s*/g, "")
+    .replace(/\[\d{1,2}:\d{2}(?::\d{2})?\]\s*[：:]?\s*/g, "")
+    .replace(/(^|[…；;。\s])约?\d{1,3}:\d{2}(?::\d{2})?\s*[：:、]\s*/g, "$1")
+    .replace(/^标题[：:]\s*/, "")
+    .replace(GLOSS_RE, "");
+  const kept = dropInternalParens(text)
+    .split(/(?<=[；;\r\n|])/)
+    .filter((part) => !INTERNAL_AUDIT_ONLY_RE.test(part))
+    .join("");
+  return dropClauses(kept);
+}
 
-  // Split by newlines / pipes / semicolons and drop crawler/audit/internal estimation chunks
-  const rawParts = withoutUrls
-    .split(/[\r\n|；;]+/)
-    .map((part) => part.trim())
-    .filter(Boolean);
+/** Spoken text may legitimately say 现价/收盘价/最低价, so only provenance words disqualify a segment. */
+const INTERNAL_AUDIT_ONLY_RE =
+  /(截图|画面|快照|抓取|Yahoo|推算|核算|按\s*Kai|不跟踪|未写|不记|Chat\s*History|条记录|转写|未核实|复核|不写入)/i;
 
-  const AUDIT_RE =
-    /(现价\s*[:：]|Yahoo|Google\s*Finance|CNBC|共\s*\d+\s*条记录|抓取|收盘价|屏幕截图|Chat\s*History|表内无现价|第\d+列=|浮盈[÷/]股数|视频中现价|推算|证据截图|快照对比|原始截图|只含短线账户|于\s*\d{4}[-/]\d{1,2}[-/]\d{1,2}|已同步|自动更新)/i;
-
-  const cleanParts: string[] = [];
-  for (const part of rawParts) {
-    if (AUDIT_RE.test(part)) continue;
-    // Strip leading log timestamp + username prefixes like "2026-12-22 14:30 @foo:" or "[12/22] user:"
-    const stripped = part
-      .replace(/^\[?\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?\]?\s*/g, "")
-      .replace(/^@?[\w.-]{2,24}\s*[:：]\s*/g, "")
-      .trim();
-    if (!stripped || AUDIT_RE.test(stripped)) continue;
-    if (!cleanParts.includes(stripped)) cleanParts.push(stripped);
+/** Discord log: turn each entry into 「月/日 谁："原话"」; anything that is only bookkeeping is dropped. */
+function cleanDiscordLog(original: string): string {
+  const segments: string[] = [];
+  let buf = "";
+  let inQuote = false;
+  for (const ch of original.replace(/https?:\/\/\S+/gi, "")) {
+    if (ch === '"') inQuote = !inQuote;
+    if (!inQuote && /[;；|\r\n]/.test(ch)) {
+      segments.push(buf);
+      buf = "";
+    } else buf += ch;
   }
+  segments.push(buf);
 
-  let summary = cleanParts.join("；").replace(/\s{2,}/g, " ").trim();
-  if (summary.length > 140) {
-    summary = `${summary.slice(0, 138).trim()}…`;
+  const out: string[] = [];
+  let lastDay = "";
+  for (const seg of segments) {
+    const text = seg.trim();
+    if (!text) continue;
+    const iso = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+    if (iso) lastDay = `${Number(iso[2])}/${Number(iso[3])}`;
+    const day = iso || /^\d{1,2}:\d{2}/.test(text) ? lastDay : "";
+    const quoteRe = /([^"]*)"([^"]+)"/g;
+    let match: RegExpExecArray | null;
+    let who = "";
+    while ((match = quoteRe.exec(text))) {
+      const before = match[1];
+      const name = speakerName(before);
+      if (name) who = name;
+      if (/未计入|发布人不确定|不计入/.test(text) && /有人称|仅期望|持有观点|无具体价/.test(text)) continue;
+      const said = dropClauses(
+        dropInternalParens(match[2].replace(/^\(re:[^)]*\)\s*/i, "").replace(/;?\s*owner replied.*$/i, "")),
+      );
+      if (!said || /^(买入|卖出|挂单)[｜|]|^挂单通知|成交均价|成交后持仓|条件买入/.test(said)) continue;
+      const head = [day, who].filter(Boolean).join(" ");
+      const line = `${head ? `${head}：` : ""}「${said}」`;
+      if (!out.includes(line)) out.push(line);
+    }
   }
-  const hasRaw = original !== summary;
-  return { summary, hasRaw };
+  return out.join("；");
+}
+
+function speakerName(before: string): string {
+  let text = before
+    .replace(/^[\s、,，)）(（]+/, "")
+    .replace(/^\d{4}-\d{1,2}-\d{1,2}/, "")
+    .replace(/（[^）]*）|\([^)]*\)/g, "")
+    .replace(/(?:\d{1,2}[:：]\d[\dx](?:\/\d{1,2}:\d{2})*|\b(?:EST|EDT|ET|UTC)\b)/g, " ")
+    .trim();
+  text = text.split(/[、,，]/).pop()?.trim() ?? "";
+  // "Name在频道…" / "Name 财经观察站/频道…"
+  text = text.split(/在(?:财经|风筝|美股|闲谈|股票|社区)/)[0].trim();
+  text = text.replace(/\s+(?:财经观察站|风筝议会|美股交易室)\s*\/.*$/, "").trim();
+  text = text.replace(/[:：]+$/, "").replace(/答$/, "").trim();
+  if (!text || text.length > 24 || /条件买入|精华摘要|根据上文/.test(text) || INTERNAL_RE.test(text) || /[@\d]{3,}/.test(text)) return "";
+  return text;
+}
+
+const noteCache = new Map<string, CleanNote>();
+
+export function cleanDisplayNote(raw: string, source: "discord" | "spoken" = "spoken"): CleanNote {
+  const original = (raw || "").trim();
+  if (!original) return { summary: "", full: "", hasRaw: false };
+  const key = `${source}|${original}`;
+  const hit = noteCache.get(key);
+  if (hit) return hit;
+  const full = source === "discord" ? cleanDiscordLog(original) : cleanSpoken(original);
+  const result = finishNote(original, full);
+  noteCache.set(key, result);
+  return result;
+}
+
+/** Holding change line: keep the buy, drop half-sold remarks and snapshot counts. */
+export function cleanChangeText(raw: string): string {
+  return raw
+    .replace(/\s*共\d+次快照/g, "")
+    .replace(/（[^（）]*）|\([^()]*\)/g, (m) =>
+      SELL_WORD_RE.test(m) || BANNED_WORD_RE.test(m) || /卖/.test(m.replace(/卖\s*put/gi, "")) ? "" : m,
+    )
+    .replace(/，进入前\d+/g, "")
+    .trim();
 }
 
 export function holdingChangeSummary(
@@ -763,9 +879,10 @@ export function holdingChangeSummary(
     const datePart = t.date ? ` · ${shortDate(t.date)}` : "";
     return { text: `${parts.join(" ")}${datePart}`, active: true, date: t.date };
   }
-  if (holding.change && !isNonBuyText(holding.change)) {
+  const changeText = cleanChangeText(holding.change);
+  if (changeText && !isNonBuyText(changeText) && !BANNED_WORD_RE.test(changeText)) {
     const datePart = holding.changeDate ? ` · ${shortDate(holding.changeDate)}` : "";
-    return { text: `${holding.change}${datePart}`, active: !holding.change.includes("无变化"), date: holding.changeDate || holding.date };
+    return { text: `${changeText}${datePart}`, active: !changeText.includes("无变化"), date: holding.changeDate || holding.date };
   }
   const snaps = snapshots
     .filter(
@@ -776,19 +893,19 @@ export function holdingChangeSummary(
     const first = shortDate(snaps[0].date);
     const last = shortDate(snaps[snaps.length - 1].date);
     return {
-      text: `无变化 (${first}–${last} 共${snaps.length}次快照)`,
+      text: `无变化（${first}–${last}）`,
       active: false,
       date: "",
     };
   }
   if (snaps.length === 1) {
     return {
-      text: `单次快照 (${shortDate(snaps[0].date)})`,
+      text: `首次记录 · ${shortDate(snaps[0].date)}`,
       active: false,
       date: "",
     };
   }
-  return { text: `快照 ${shortDate(holding.date)}`, active: false, date: "" };
+  return { text: `截至 ${shortDate(holding.date)}`, active: false, date: "" };
 }
 
 export function money(value: number): string {

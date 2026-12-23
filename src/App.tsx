@@ -112,6 +112,12 @@ export default function App() {
   const hotScrollRef = useRef<number>(0);
   const settingsTouchStartY = useRef<number | null>(null);
   const settingsHistoryPushed = useRef<boolean>(false);
+  const settingsScrollY = useRef<number>(0);
+
+  // We restore scroll ourselves; the browser's own restoration jumps to the top on history.back()
+  useEffect(() => {
+    if ("scrollRestoration" in window.history) window.history.scrollRestoration = "manual";
+  }, []);
 
   // Sync theme with system preference when set to "system"
   useEffect(() => {
@@ -144,6 +150,15 @@ export default function App() {
     return () => {
       document.body.style.overflow = prevOverflow;
       window.removeEventListener("popstate", onPopState);
+      // Put the list back exactly where it was, including after the async history.back()
+      const y = settingsScrollY.current;
+      const restore = () => window.scrollTo(0, y);
+      restore();
+      requestAnimationFrame(restore);
+      window.addEventListener("popstate", restore, { once: true });
+      window.setTimeout(() => {
+        window.removeEventListener("popstate", restore);
+      }, 400);
     };
   }, [settingsOpen]);
 
@@ -278,7 +293,7 @@ export default function App() {
     const all = [...cleanDiscordQuotes, ...cleanBloggerQuotes];
     return all
       .filter((q) => {
-        const hay = `${q.ticker} ${q.name} ${q.author} ${q.channel} ${shortChannel(q.channel)} ${q.direction} ${q.note}`.toLowerCase();
+        const hay = `${q.ticker} ${q.name} ${q.author} ${q.channel} ${shortChannel(q.channel)} ${q.direction} ${cleanDisplayNote(q.note, q.author ? "spoken" : "discord").full}`.toLowerCase();
         return hay.includes(searchQuery);
       })
       .sort((a, b) => b.dateKey - a.dateKey || a.ticker.localeCompare(b.ticker));
@@ -366,18 +381,13 @@ export default function App() {
     }
     const subtitle = parts.join(" · ");
 
-    // #6: Clear unambiguous price labels — always show target buy price (q.buy), never historical q.latest
-    const subPrice = isDiscord
-      ? q.buy != null && Math.abs(q.buy - q.spot) > 0.001
-        ? `买点 ${formatTickerPrice(q.buy, q.ticker)}`
-        : ""
-      : q.add != null
-        ? `加仓 ${formatTickerPrice(q.add, q.ticker)}`
-        : q.buy != null && Math.abs(q.buy - q.spot) > 0.001
-          ? `买点 ${formatTickerPrice(q.buy, q.ticker)}`
-          : "";
+    // #6: every list shows the buy point only; the add price lives in the detail and is never passed off as one
+    const subPrice = q.buy != null ? `买点 ${formatTickerPrice(q.buy, q.ticker)}` : q.add != null ? "暂无买点" : "";
 
-    const { summary: cleanNote, hasRaw } = cleanDisplayNote(q.note);
+    const { summary: cleanNote, hasRaw } = cleanDisplayNote(
+      q.note,
+      isDiscord ? "discord" : "spoken",
+    );
 
     return (
       <div key={q.id} className="quote-item">
@@ -409,7 +419,7 @@ export default function App() {
               </div>
               {q.buy != null && (
                 <div className="detail-kv">
-                  <span className="detail-k">目标买点</span>
+                  <span className="detail-k">买点</span>
                   <span className="detail-v">{formatTickerPrice(q.buy, q.ticker)}</span>
                 </div>
               )}
@@ -495,6 +505,8 @@ export default function App() {
 
   return (
     <div className="app-shell">
+      {/* Stays on screen so settings can be opened, and closed again, at any scroll position */}
+      <div className="top-sticky">
       <header className="top-bar">
         <div className="brand-group">
           <h1 className="brand-title">荐股</h1>
@@ -516,6 +528,8 @@ export default function App() {
             className={`icon-btn${isSearchMode ? " active" : ""}`}
             aria-label="搜索"
             onClick={() => {
+              // The bar is reachable mid-list now, so start search results from the top
+              if (!isSearchMode) window.scrollTo(0, 0);
               setSearchOpen((v) => {
                 const next = !v;
                 if (!next) setSearch("");
@@ -532,7 +546,10 @@ export default function App() {
             type="button"
             className={`icon-btn${settingsOpen ? " active" : ""}`}
             aria-label="设置"
-            onClick={() => setSettingsOpen(true)}
+            onClick={() => {
+              settingsScrollY.current = window.scrollY;
+              setSettingsOpen(true);
+            }}
           >
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
               <circle cx="12" cy="12" r="3" />
@@ -590,6 +607,7 @@ export default function App() {
           </button>
         </div>
       )}
+      </div>
 
       {/* #5: Hide source tabs during search mode so there is zero conflict */}
       {!isSearchMode && (
@@ -799,7 +817,7 @@ export default function App() {
               {holdingsOpen && (
                 <div className="holdings-panel">
                   <div className="holdings-meta">
-                    持仓 {activeHoldings.length} 只 · 快照 {latestHoldingDate}
+                    持仓 {activeHoldings.length} 只 · 截至 {latestHoldingDate}
                   </div>
                   <div className="holdings-cols">
                     <span>股票</span>
@@ -818,8 +836,8 @@ export default function App() {
                     const pnlClass =
                       h.pnlPct == null ? "" : h.pnlPct >= 0 ? "pos" : "neg";
                     const cleanSaid = cleanDisplayNote(h.said);
-                    const cleanNote = cleanDisplayNote(h.note);
-                    const rawCombined = [h.said, h.note].filter(Boolean).join("\n");
+                    // Holding notes are crawl/screenshot provenance, so they only ever go into 原始记录
+                    const rawCombined = [h.change, h.said, h.note].filter(Boolean).join("\n");
                     return (
                       <div key={h.id} className="holding-item">
                         <button
@@ -870,9 +888,6 @@ export default function App() {
                             {cleanSaid.summary && (
                               <div className="detail-note">「{cleanSaid.summary}」</div>
                             )}
-                            {cleanNote.summary && (
-                              <div className="detail-note">{cleanNote.summary}</div>
-                            )}
                             <div className="detail-footer">
                               {h.href && !h.href.includes("drive.google.com") && (
                                 <a
@@ -884,7 +899,7 @@ export default function App() {
                                   原视频{h.at ? ` (${h.at})` : ""} ↗
                                 </a>
                               )}
-                              {(cleanSaid.hasRaw || cleanNote.hasRaw) && rawCombined && (
+                              {rawCombined && (
                                 <details className="raw-details">
                                   <summary>原始记录</summary>
                                   <div className="raw-body">{rawCombined}</div>
@@ -1022,6 +1037,7 @@ export default function App() {
                     const next = e.target.value;
                     handleSetDefaultTab(next);
                     setActiveTab(next);
+                    settingsScrollY.current = 0; // different list, start at its top
                   }}
                 >
                   {tabIds.map((tab) => (

@@ -88,11 +88,19 @@ body {
   max-width: 430px;
   min-height: 100vh;
   margin: 0 auto;
-  padding: calc(10px + env(safe-area-inset-top, 0px)) 0 calc(32px + env(safe-area-inset-bottom, 0px));
+  padding: 0 0 calc(32px + env(safe-area-inset-bottom, 0px));
   background: var(--bg);
 }
 
 /* Header */
+.top-sticky {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  padding-top: calc(10px + env(safe-area-inset-top, 0px));
+  background: var(--bg);
+}
+
 .top-bar {
   display: flex;
   align-items: center;
