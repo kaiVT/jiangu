@@ -654,6 +654,7 @@ body {
   color: var(--text);
   margin-bottom: 6px;
   word-break: break-word;
+  white-space: pre-line;
 }
 
 .detail-link {

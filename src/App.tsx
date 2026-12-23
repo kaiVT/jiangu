@@ -6,6 +6,8 @@ import {
   type Quote,
   averageGap,
   cleanDisplayNote,
+  holdingPlans,
+  holdingQuote,
   formatTickerPrice,
   groupAuthors,
   hasFreshAuthorHoldings,
@@ -835,8 +837,9 @@ export default function App() {
                     );
                     const pnlClass =
                       h.pnlPct == null ? "" : h.pnlPct >= 0 ? "pos" : "neg";
-                    const cleanSaid = cleanDisplayNote(h.said);
-                    // Holding notes are crawl/screenshot provenance, so they only ever go into 原始记录
+                    const cleanSaid = cleanDisplayNote(holdingQuote(h.said, h.note));
+                    const plans = holdingPlans(h.note);
+                    // The rest of the note is crawl/screenshot provenance, so it only goes into 原始记录
                     const rawCombined = [h.change, h.said, h.note].filter(Boolean).join("\n");
                     return (
                       <div key={h.id} className="holding-item">
@@ -887,6 +890,9 @@ export default function App() {
                             </div>
                             {cleanSaid.summary && (
                               <div className="detail-note">「{cleanSaid.summary}」</div>
+                            )}
+                            {plans.length > 0 && (
+                              <div className="detail-note">{plans.join("\n")}</div>
                             )}
                             <div className="detail-footer">
                               {h.href && !h.href.includes("drive.google.com") && (

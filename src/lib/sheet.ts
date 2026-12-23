@@ -711,10 +711,27 @@ export type CleanNote = { summary: string; full: string; hasRaw: boolean };
 
 function dropInternalParens(text: string): string {
   return text
-    .replace(/（[^（）]*）|\([^()]*\)/g, (m) =>
-      INTERNAL_RE.test(m) || SELL_WORD_RE.test(m) || BANNED_WORD_RE.test(m) ? "" : m,
-    )
+    .replace(/（[^（）]*）|\([^()]*\)/g, (m) => {
+      // Judge each remark on its own, so a reason or a split-adjusted level survives next to a transcription note.
+      const kept = m
+        .slice(1, -1)
+        .split(/[；;]/)
+        .filter((part) => {
+          if (SELL_WORD_RE.test(part) || BANNED_WORD_RE.test(part)) return false;
+          return !INTERNAL_RE.test(/^\s*拆股后/.test(part) ? part.replace("拆股后", "") : part);
+        });
+      return kept.length ? `（${kept.join("；").trim()}）` : "";
+    })
     .trim();
+}
+
+/** "350-370就卖出" is a price plan the blogger gives viewers; only trades already made are sell records. */
+function isPricePlan(piece: string): boolean {
+  return (
+    /\d{2,}/.test(piece) &&
+    /(就|可以|考虑|分批|^\s*\d+\s*[-–—到]\s*\d+\s*)[^，。]{0,8}卖(出|了)/.test(piece) &&
+    !/(减仓|清仓|平仓|止盈|我(今天|昨天|已经|刚)|已卖|卖了?\s*\d)/.test(piece)
+  );
 }
 
 /** Drop clauses that name a banned ticker or a sell action, marking the gap with an ellipsis. */
@@ -723,7 +740,7 @@ function dropClauses(text: string): string {
   let out = "";
   let gap = false;
   for (const piece of pieces) {
-    if (BANNED_WORD_RE.test(piece) || SELL_WORD_RE.test(piece)) {
+    if (BANNED_WORD_RE.test(piece) || (SELL_WORD_RE.test(piece) && !isPricePlan(piece))) {
       gap = true;
       continue;
     }
@@ -735,9 +752,9 @@ function dropClauses(text: string): string {
 }
 
 function finishNote(original: string, full: string): CleanNote {
-  const text = full.replace(/\s{2,}/g, " ").trim();
-  const summary = text.length > 140 ? `${text.slice(0, 138).trim()}…` : text;
-  return { summary, full: text, hasRaw: Boolean(original) && original !== summary };
+  const text = full.replace(/[^\S\n]{2,}/g, " ").trim();
+  // Never cut the text: stop-loss and target prices often sit at the end.
+  return { summary: text, full: text, hasRaw: Boolean(original) && original !== text };
 }
 
 /** Blogger quote: keep the spoken words, drop timestamps, transcription remarks and provenance. */
@@ -748,6 +765,7 @@ function cleanSpoken(original: string): string {
     .replace(/\[\d{1,2}:\d{2}(?::\d{2})?\]\s*[：:]?\s*/g, "")
     .replace(/(^|[…；;。\s])约?\d{1,3}:\d{2}(?::\d{2})?\s*[：:、]\s*/g, "$1")
     .replace(/^标题[：:]\s*/, "")
+    .replace(/卖出[^，,。；;：:\d]{1,8}然后(?=买入)/g, "")
     .replace(GLOSS_RE, "");
   const kept = dropInternalParens(text)
     .split(/(?<=[；;\r\n|])/)
@@ -781,7 +799,22 @@ function cleanDiscordLog(original: string): string {
     if (!text) continue;
     const iso = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
     if (iso) lastDay = `${Number(iso[2])}/${Number(iso[3])}`;
-    const day = iso || /^\d{1,2}:\d{2}/.test(text) ? lastDay : "";
+    const short = text.match(/^(\d{1,2})\/(\d{1,2})(?=\s)/);
+    if (short) lastDay = `${Number(short[1])}/${Number(short[2])}`;
+    const day = iso || short || /^[^"]{0,16}\d{1,2}:\d{2}/.test(text) ? lastDay : "";
+    const push = (line: string) => {
+      if (line && !out.includes(line)) out.push(line);
+    };
+    const split = text.match(/([\d.]+)\s*按.*?的\s*1\s*拆\s*(\d+)\s*调整为\s*([\d.]+)/);
+    if (split) {
+      push(`${split[1]} 是拆股前价格，1 拆 ${split[2]} 后约 ${split[3]}`);
+      continue;
+    }
+    if (!text.includes('"')) {
+      const plan = unquotedPlan(text);
+      if (plan) push(day ? `${day} ${plan}` : plan);
+      continue;
+    }
     const quoteRe = /([^"]*)"([^"]+)"/g;
     let match: RegExpExecArray | null;
     let who = "";
@@ -789,23 +822,49 @@ function cleanDiscordLog(original: string): string {
       const before = match[1];
       const name = speakerName(before);
       if (name) who = name;
-      if (/未计入|发布人不确定|不计入/.test(text) && /有人称|仅期望|持有观点|无具体价/.test(text)) continue;
+      if (/发布人不确定/.test(text)) continue;
+      const tail = unquotedPlan(text.slice(quoteRe.lastIndex).split('"')[0]);
       const said = dropClauses(
         dropInternalParens(match[2].replace(/^\(re:[^)]*\)\s*/i, "").replace(/;?\s*owner replied.*$/i, "")),
       );
       if (!said || /^(买入|卖出|挂单)[｜|]|^挂单通知|成交均价|成交后持仓|条件买入/.test(said)) continue;
       const head = [day, who].filter(Boolean).join(" ");
-      const line = `${head ? `${head}：` : ""}「${said}」`;
-      if (!out.includes(line)) out.push(line);
+      push(`${head ? `${head}：` : ""}「${said}」${tail ? `，${tail}` : ""}`);
     }
   }
-  return out.join("；");
+  return out.join("\n");
 }
+
+/** Buy plan, reason or key level that the sheet noted without quotation marks. */
+const PLAN_RE = /(买|加仓|补仓|建仓|开仓|入场|参与|挂单|支撑|止损|防守|目标|回调|再加|入場|買|參與|目標|回調|\d\s*加|抄底|低吸)/;
+
+function unquotedPlan(raw: string): string {
+  if (/实盘记录|操作日志|副账户|主账户|IBKR/.test(raw)) return "";
+  const text = raw
+    .replace(/[（(][^（）()]*(?:财经观察站|风筝议会|美股交易室)[^（）()]*[）)]/g, "：")
+    .replace(/在?(?:财经观察站|风筝议会|美股交易室)\s*\/\s*[^\s，,：:]+/g, "：")
+    .replace(/recommendation[:：]|@everyone/gi, "")
+    .replace(/^\s*(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}\/\d{1,2}(?=\s))/, "")
+    .replace(/\d{1,2}:\d[\dx](?:\/\d{1,2}:\d{2})*|\b(?:EST|EDT|ET|UTC)\b/g, "")
+    .replace(/（[^（）]*）|\([^()]*\)/g, (m) =>
+      /\d/.test(m) && PLAN_RE.test(m) && !INTERNAL_RE.test(m) ? m : "",
+    )
+    .replace(/^[\s、,，：:]+/, "")
+    .replace(/：\s*(?:实盘)?[：:]?\s*/g, "：");
+  const kept = (text.match(/[^，,。；;]+[，,。；;]*/g) ?? []).filter((part) => !PLAN_AUDIT_RE.test(part));
+  if (!/\d/.test(kept.join("")) || !PLAN_RE.test(kept.join(""))) return "";
+  return dropClauses(kept.join("")).replace(/[，,、；;\s]+$/, "").replace(/,/g, "，").replace(/\(/g, "（").replace(/\)/g, "）");
+}
+
+/** Bookkeeping that can sit next to an unquoted plan. 限价挂单 is part of the plan, so it stays. */
+const PLAN_AUDIT_RE =
+  /(原最低|最低价|最低档|新最低|条记录|现价[:：]|Yahoo|抓取|截图|快照|未改|不变|未变|计入|原帖|并入|合并|推断|推算|未知推荐人|消息未写)/i;
 
 function speakerName(before: string): string {
   let text = before
     .replace(/^[\s、,，)）(（]+/, "")
     .replace(/^\d{4}-\d{1,2}-\d{1,2}/, "")
+    .replace(/#\d{4}\b/, "")
     .replace(/（[^）]*）|\([^)]*\)/g, "")
     .replace(/(?:\d{1,2}[:：]\d[\dx](?:\/\d{1,2}:\d{2})*|\b(?:EST|EDT|ET|UTC)\b)/g, " ")
     .trim();
@@ -830,6 +889,20 @@ export function cleanDisplayNote(raw: string, source: "discord" | "spoken" = "sp
   const result = finishNote(original, full);
   noteCache.set(key, result);
   return result;
+}
+
+/** Dated add plans written on the blogger's own chart, e.g. "26年10月20计划320-360再加4%". */
+export function holdingPlans(note: string): string[] {
+  const found = (note || "").match(/\d{2}年\d{1,2}月\d{1,2}日?\s*计划[^；;」|]*/g) ?? [];
+  return [...new Set(found.map((line) => dropClauses(line.trim())).filter(Boolean))].map((line) =>
+    line.replace(/^\d{2}年(\d{1,2})月(\d{1,2})日?\s*/, "$1/$2 "),
+  );
+}
+
+/** The blogger's own words when they sit in the note instead of the quote column. */
+export function holdingQuote(said: string, note: string): string {
+  if (said.trim()) return said;
+  return (note || "").match(/口播[^「]{0,30}「([^」]+)」/)?.[1] ?? "";
 }
 
 /** Holding change line: keep the buy, drop half-sold remarks and snapshot counts. */
