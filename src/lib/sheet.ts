@@ -846,3 +846,17 @@ export function hasFreshAuthorHoldings(
   }
   return trades.some((t) => t.author === authorId && isFreshDate(t.date, todayKey));
 }
+
+export function currencySymbol(ticker: string): string {
+  const upper = ticker.trim().toUpperCase();
+  if (/\.(PA|DE|AS|MI|MC|BR|VI|HE|IR|LS)$/.test(upper)) return "€";
+  if (/\.HK$/.test(upper)) return "HK$";
+  if (/\.L$/.test(upper)) return "£";
+  if (/\.T$/.test(upper)) return "¥";
+  if (/\.(KS|KQ)$/.test(upper)) return "₩";
+  return "$";
+}
+
+export function formatTickerPrice(value: number, ticker: string): string {
+  return `${currencySymbol(ticker)}${money(value)}`;
+}

@@ -1,18 +1,17 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BLOGGER_META } from "./lib/bloggers";
 import { fetchAllLiveSheets, type LiveSheetData } from "./lib/fetch-sheets";
 import {
   type Holding,
   type Quote,
-  avatarCode,
   averageGap,
+  formatTickerPrice,
   groupAuthors,
   hasFreshAuthorHoldings,
   holdingChangeSummary,
   isFreshDate,
   isFreshHoldingChange,
   isFreshQuote,
-  money,
   pct,
   quoteStatus,
   shortChannel,
@@ -40,16 +39,21 @@ function loadDefaultTab(): string {
 
 function formatSyncTime(date: Date): string {
   return new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "America/New_York",
     hour: "2-digit",
     minute: "2-digit",
     hour12: false,
   }).format(date);
 }
 
-function groupByDate(rows: Quote[]): { dateLabel: string; dateKey: number; rows: Quote[] }[] {
+function groupByDate(
+  rows: Quote[],
+  todayKey: number,
+): { dateLabel: string; dateKey: number; rows: Quote[] }[] {
   const map = new Map<string, { dateLabel: string; dateKey: number; rows: Quote[] }>();
   for (const row of rows) {
-    const label = row.date ? shortDate(row.date) : "未知日期";
+    const base = row.date ? shortDate(row.date) : "未知日期";
+    const label = row.dateKey === todayKey ? `今天 · ${base}` : base;
     const key = `${row.dateKey}|${label}`;
     const bucket = map.get(key) ?? { dateLabel: label, dateKey: row.dateKey, rows: [] };
     bucket.rows.push(row);
@@ -77,9 +81,9 @@ export default function App() {
   const [defaultTab, setDefaultTab] = useState<string>(loadDefaultTab);
   const [activeTab, setActiveTab] = useState<string>(loadDefaultTab);
   const [settingsOpen, setSettingsOpen] = useState(false);
-
+  const [searchOpen, setSearchOpen] = useState(false);
   const [monthOpen, setMonthOpen] = useState(false);
-  const [monthShowAll, setMonthShowAll] = useState(false);
+
   const [search, setSearch] = useState("");
   const [channelFilter, setChannelFilter] = useState("all");
   const [discordStatus, setDiscordStatus] = useState<DiscordStatusFilter>("all");
@@ -89,10 +93,18 @@ export default function App() {
   const [holdingsOpen, setHoldingsOpen] = useState(false);
   const [expandedHoldingId, setExpandedHoldingId] = useState<string | null>(null);
 
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     localStorage.setItem(THEME_KEY, theme);
   }, [theme]);
+
+  useEffect(() => {
+    if (searchOpen) {
+      setTimeout(() => searchInputRef.current?.focus(), 40);
+    }
+  }, [searchOpen]);
 
   const handleSetDefaultTab = (tab: string) => {
     setDefaultTab(tab);
@@ -133,6 +145,30 @@ export default function App() {
     }
   }, [data, tabIds, activeTab]);
 
+  const todayKey = useMemo(() => todayEtDateKey(data?.syncedAt ?? new Date()), [data]);
+
+  const freshTabs = useMemo(() => {
+    const set = new Set<string>();
+    if (!data) return set;
+    if (data.discordQuotes.some((q) => isFreshQuote(q, todayKey))) {
+      set.add("Discord");
+    }
+    for (const g of authorGroups) {
+      const hasFreshQ = g.rows.some((q) => isFreshQuote(q, todayKey));
+      const hasFreshH = hasFreshAuthorHoldings(
+        g.id,
+        data.holdingsBook[g.id] ?? [],
+        data.snapshots,
+        data.trades,
+        todayKey,
+      );
+      if (hasFreshQ || hasFreshH) {
+        set.add(g.id);
+      }
+    }
+    return set;
+  }, [data, authorGroups, todayKey]);
+
   const monthlyPicks = useMemo(() => {
     if (!data) return [];
     return [...data.discordPicks]
@@ -151,6 +187,17 @@ export default function App() {
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "zh"))
       .map(([name]) => name);
   }, [data]);
+
+  const freshChannels = useMemo(() => {
+    const set = new Set<string>();
+    if (!data) return set;
+    for (const q of data.discordQuotes) {
+      if (isFreshQuote(q, todayKey)) {
+        set.add(shortChannel(q.channel));
+      }
+    }
+    return set;
+  }, [data, todayKey]);
 
   const searchQuery = search.trim().toLowerCase();
   const searchResults = useMemo(() => {
@@ -188,41 +235,6 @@ export default function App() {
     [authorGroups, activeTab],
   );
 
-  const todayKey = useMemo(() => todayEtDateKey(data?.syncedAt ?? new Date()), [data]);
-
-  const freshTabs = useMemo(() => {
-    const set = new Set<string>();
-    if (!data) return set;
-    if (data.discordQuotes.some((q) => isFreshQuote(q, todayKey))) {
-      set.add("Discord");
-    }
-    for (const g of authorGroups) {
-      const hasFreshQ = g.rows.some((q) => isFreshQuote(q, todayKey));
-      const hasFreshH = hasFreshAuthorHoldings(
-        g.id,
-        data.holdingsBook[g.id] ?? [],
-        data.snapshots,
-        data.trades,
-        todayKey,
-      );
-      if (hasFreshQ || hasFreshH) {
-        set.add(g.id);
-      }
-    }
-    return set;
-  }, [data, authorGroups, todayKey]);
-
-  const freshChannels = useMemo(() => {
-    const set = new Set<string>();
-    if (!data) return set;
-    for (const q of data.discordQuotes) {
-      if (isFreshQuote(q, todayKey)) {
-        set.add(shortChannel(q.channel));
-      }
-    }
-    return set;
-  }, [data, todayKey]);
-
   const activeHoldings: Holding[] = useMemo(() => {
     if (!data || activeTab === "Discord") return [];
     return data.holdingsBook[activeTab] ?? [];
@@ -252,20 +264,32 @@ export default function App() {
     const expanded = expandedQuoteId === q.id;
     const status = quoteStatus(q);
     const isDiscord = !q.author;
-    const subtitle = isSearchMode
-      ? isDiscord
-        ? `Discord · ${shortChannel(q.channel)}${q.votes && q.votes > 1 ? ` · ${q.votes}人` : ""}`
-        : `${q.author}${q.direction ? ` · ${q.direction}` : ""}`
-      : isDiscord
-        ? `${q.name}${q.votes && q.votes > 1 ? ` · ${q.votes}人` : ""}`
-        : q.direction || q.name;
+    const ch = isDiscord && q.channel ? shortChannel(q.channel) : "";
+    const parts: string[] = [];
+    if (isSearchMode) {
+      if (isDiscord) {
+        parts.push("Discord");
+        if (ch) parts.push(ch);
+        if (q.votes && q.votes > 1) parts.push(`${q.votes}人`);
+      } else {
+        parts.push(q.author);
+        if (q.direction) parts.push(q.direction);
+      }
+    } else if (isDiscord) {
+      if (q.name && q.name !== q.ticker) parts.push(q.name);
+      if (q.votes && q.votes > 1) parts.push(`${q.votes}人`);
+      if (ch && channelFilter === "all") parts.push(ch);
+    } else {
+      parts.push(q.direction || q.name);
+    }
+    const subtitle = parts.join(" · ");
 
     const subPrice = isDiscord
       ? q.latest != null && q.buy != null && Math.abs(q.latest - q.buy) > 0.001
-        ? `最新 $${money(q.latest)}`
+        ? `最新 ${formatTickerPrice(q.latest, q.ticker)}`
         : ""
       : q.add != null
-        ? `加仓 $${money(q.add)}`
+        ? `加仓 ${formatTickerPrice(q.add, q.ticker)}`
         : "";
 
     return (
@@ -275,16 +299,15 @@ export default function App() {
           className="quote-row"
           onClick={() => setExpandedQuoteId(expanded ? null : q.id)}
         >
-          <div className="avatar">{avatarCode(q.ticker)}</div>
           <div className="quote-main">
             <div className="quote-ticker">
               <span>{q.ticker}</span>
               {isFreshQuote(q, todayKey) && <FreshDot />}
             </div>
-            <div className="quote-sub">{subtitle}</div>
+            {subtitle && <div className="quote-sub">{subtitle}</div>}
           </div>
           <div className="quote-right">
-            <div className="quote-spot">{"$" + money(q.spot)}</div>
+            <div className="quote-spot">{formatTickerPrice(q.spot, q.ticker)}</div>
             {subPrice && <div className="quote-subprice">{subPrice}</div>}
             <div className={`quote-status ${status.kind}`}>{status.label}</div>
           </div>
@@ -293,10 +316,10 @@ export default function App() {
         {expanded && (
           <div className="quote-detail">
             <div className="detail-meta">
-              {q.buy != null && <span>{"开仓 $" + money(q.buy)}</span>}
-              {q.add != null && <span>{"加仓 $" + money(q.add)}</span>}
+              {q.buy != null && <span>{`开仓 ${formatTickerPrice(q.buy, q.ticker)}`}</span>}
+              {q.add != null && <span>{`加仓 ${formatTickerPrice(q.add, q.ticker)}`}</span>}
               <span>涨跌 {pct(q.gap)}</span>
-              {isDiscord && q.channel && <span>{shortChannel(q.channel)}</span>}
+              {isDiscord && ch && <span>{ch}</span>}
               {q.latestWho && <span>最新 {q.latestWho}</span>}
             </div>
             {q.note && <div className="detail-note">{q.note}</div>}
@@ -317,17 +340,14 @@ export default function App() {
   };
 
   const renderDateGroups = (rows: Quote[], isSearchMode: boolean) => {
-    const groups = groupByDate(rows);
+    const groups = groupByDate(rows, todayKey);
     if (!groups.length) {
       return <div className="state-box">暂无符合条件的记录</div>;
     }
     return (
       <>
-        <div className="list-col-head">
-          <span>现价</span>
-        </div>
-        {groups.map((g) => (
-          <div key={`${g.dateKey}-${g.dateLabel}`} className="date-group">
+        {groups.map((g, idx) => (
+          <div key={`${g.dateKey}-${g.dateLabel}`} className={`date-group${idx === 0 ? " first" : ""}`}>
             <div className="date-heading">{g.dateLabel}</div>
             {g.rows.map((q) => renderQuoteRow(q, isSearchMode))}
           </div>
@@ -349,132 +369,115 @@ export default function App() {
         <div className="brand-group">
           <h1 className="brand-title">荐股</h1>
           {data && (
-            <span className="live-badge" title="浏览器实时直拉 Google Sheet">
-              <span className="live-dot" />
-              实时直拉 · {formatSyncTime(data.syncedAt)}
-            </span>
+            <button
+              type="button"
+              className="sync-text"
+              title="点击重新拉取实时 Google Sheet"
+              disabled={refreshing}
+              onClick={() => void loadData(true)}
+            >
+              {refreshing ? "更新中…" : `${formatSyncTime(data.syncedAt)} 更新`}
+            </button>
           )}
         </div>
         <div className="top-actions">
           <button
             type="button"
+            className={`icon-btn${searchOpen || searchQuery ? " active" : ""}`}
+            aria-label="搜索"
+            onClick={() => {
+              setSearchOpen((v) => {
+                const next = !v;
+                if (!next) setSearch("");
+                return next;
+              });
+              if (settingsOpen) setSettingsOpen(false);
+            }}
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="11" cy="11" r="7.5" />
+              <line x1="20" y1="20" x2="16.4" y2="16.4" />
+            </svg>
+          </button>
+          <button
+            type="button"
             className={`icon-btn${settingsOpen ? " active" : ""}`}
             aria-label="设置"
-            onClick={() => setSettingsOpen((v) => !v)}
+            onClick={() => {
+              setSettingsOpen((v) => !v);
+              if (searchOpen && !searchQuery) setSearchOpen(false);
+            }}
           >
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
               <circle cx="12" cy="12" r="3" />
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
             </svg>
           </button>
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label="刷新数据"
-            disabled={refreshing}
-            onClick={() => void loadData(true)}
-          >
-            <svg
-              className={refreshing ? "spin" : ""}
-              width="20"
-              height="20"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.9"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-              <polyline points="21 3 21 9 15 9" />
-            </svg>
-          </button>
         </div>
       </header>
 
-      {!searchQuery && !settingsOpen && monthlyPicks.length > 0 && (
-        <section className="month-card">
+      {(searchOpen || searchQuery) && (
+        <div className="search-bar-row">
+          <div className="search-wrap">
+            <svg
+              className="search-icon"
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <circle cx="11" cy="11" r="8" />
+              <line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+            <input
+              ref={searchInputRef}
+              type="text"
+              className="search-input"
+              placeholder="搜索代码、公司、博主或频道"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            {search && (
+              <button
+                type="button"
+                className="search-clear"
+                aria-label="清空搜索"
+                onClick={() => setSearch("")}
+              >
+                ×
+              </button>
+            )}
+          </div>
           <button
             type="button"
-            className="month-header"
-            onClick={() => setMonthOpen((v) => !v)}
+            className="search-cancel"
+            onClick={() => {
+              setSearch("");
+              setSearchOpen(false);
+            }}
           >
-            <span>今月推荐</span>
-            <span className="month-toggle">{monthOpen ? "收起" : "展开"}</span>
+            取消
           </button>
-          {monthOpen && (
-            <div className="month-body">
-              <div className="month-cols">
-                <span>股票</span>
-                <span>开仓价位</span>
-                <span>人数</span>
-              </div>
-              {(monthShowAll ? monthlyPicks : monthlyPicks.slice(0, 4)).map((pick) => (
-                <button
-                  key={pick.ticker}
-                  type="button"
-                  className="month-row"
-                  onClick={() => setSearch(pick.ticker)}
-                >
-                  <span className="month-ticker">
-                    <span>{pick.ticker}</span>
-                    {(isFreshDate(pick.date, todayKey) || isFreshDate(pick.latestDate, todayKey)) && <FreshDot />}
-                  </span>
-                  <span className="month-price">{"$" + money(pick.buy)}</span>
-                  <span className="month-votes">{pick.votes}</span>
-                </button>
-              ))}
-              {monthlyPicks.length > 4 && (
-                <button
-                  type="button"
-                  className="month-more"
-                  onClick={() => setMonthShowAll((v) => !v)}
-                >
-                  {monthShowAll ? "收起" : "展开"}
-                </button>
-              )}
-            </div>
-          )}
-        </section>
+        </div>
       )}
-
-      <div className="search-wrap">
-        <svg
-          className="search-icon"
-          width="15"
-          height="15"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <circle cx="11" cy="11" r="8" />
-          <line x1="21" y1="21" x2="16.65" y2="16.65" />
-        </svg>
-        <input
-          type="text"
-          className="search-input"
-          placeholder="搜索全部"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-        />
-        {search && (
-          <button
-            type="button"
-            className="search-clear"
-            aria-label="清空搜索"
-            onClick={() => setSearch("")}
-          >
-            ×
-          </button>
-        )}
-      </div>
 
       {settingsOpen && (
         <section className="settings-panel">
-          <div className="settings-label">外观</div>
+          <div className="settings-head">
+            <div className="settings-label">外观</div>
+            <button
+              type="button"
+              className="settings-refresh-btn"
+              disabled={refreshing}
+              onClick={() => void loadData(true)}
+            >
+              {refreshing ? "刷新中…" : "立即刷新数据"}
+            </button>
+          </div>
           <div className="theme-grid">
             {(
               [
@@ -498,7 +501,43 @@ export default function App() {
             ))}
           </div>
 
-          <div className="settings-label">默认打开</div>
+          {monthlyPicks.length > 0 && (
+            <div className="settings-section">
+              <button
+                type="button"
+                className="month-header"
+                onClick={() => setMonthOpen((v) => !v)}
+              >
+                <span>今月推荐（按人数）</span>
+                <span className="month-toggle">{monthOpen ? "收起" : "展开"}</span>
+              </button>
+              {monthOpen && (
+                <div className="month-body">
+                  {monthlyPicks.slice(0, 8).map((pick) => (
+                    <button
+                      key={pick.ticker}
+                      type="button"
+                      className="month-row"
+                      onClick={() => {
+                        setSettingsOpen(false);
+                        setSearchOpen(true);
+                        setSearch(pick.ticker);
+                      }}
+                    >
+                      <span className="month-ticker">
+                        <span>{pick.ticker}</span>
+                        {(isFreshDate(pick.date, todayKey) || isFreshDate(pick.latestDate, todayKey)) && <FreshDot />}
+                      </span>
+                      <span className="month-price">{formatTickerPrice(pick.buy, pick.ticker)}</span>
+                      <span className="month-votes">{pick.votes}人</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="settings-label" style={{ marginTop: 14 }}>默认打开</div>
           <div className="default-tab-list">
             {tabIds.map((tab) => (
               <button
@@ -508,6 +547,7 @@ export default function App() {
                 onClick={() => {
                   handleSetDefaultTab(tab);
                   setActiveTab(tab);
+                  setSettingsOpen(false);
                 }}
               >
                 <span>{tab}</span>
@@ -518,26 +558,29 @@ export default function App() {
         </section>
       )}
 
-      <nav className="tabs-row" aria-label="来源分类">
-        {tabIds.map((tab) => (
-          <button
-            key={tab}
-            type="button"
-            className={`tab-btn${activeTab === tab ? " active" : ""}`}
-            onClick={() => {
-              setActiveTab(tab);
-              setHoldingsOpen(false);
-              setExpandedQuoteId(null);
-              setExpandedHoldingId(null);
-              setBloggerStatus("all");
-              if (settingsOpen) setSettingsOpen(false);
-            }}
-          >
-            <span>{tab}</span>
-            {freshTabs.has(tab) && <FreshDot />}
-          </button>
-        ))}
-      </nav>
+      <div className="tabs-shell">
+        <nav className="tabs-row" aria-label="来源分类">
+          {tabIds.map((tab) => (
+            <button
+              key={tab}
+              type="button"
+              className={`tab-btn${activeTab === tab ? " active" : ""}`}
+              onClick={() => {
+                setActiveTab(tab);
+                setHoldingsOpen(false);
+                setExpandedQuoteId(null);
+                setExpandedHoldingId(null);
+                setBloggerStatus("all");
+                if (settingsOpen) setSettingsOpen(false);
+              }}
+            >
+              <span>{tab}</span>
+              {freshTabs.has(tab) && <FreshDot />}
+            </button>
+          ))}
+        </nav>
+        <div className="tabs-fade" aria-hidden="true" />
+      </div>
 
       {error && <div className="error-banner">{error}</div>}
 
@@ -545,39 +588,41 @@ export default function App() {
         <div className="state-box">正在实时拉取 Google Sheet 数据…</div>
       ) : searchQuery ? (
         <main>
-          <div className="stats-line">{searchResults.length} 条</div>
+          <div className="summary-row">
+            <div className="summary-left">
+              共找到 <b>{searchResults.length}</b> 条匹配记录
+            </div>
+          </div>
           {renderDateGroups(searchResults, true)}
         </main>
       ) : activeTab === "Discord" ? (
         <main>
-          <div className="stats-line">
-            <span className="stats-accent">{discordBuyCount}</span> 到价 · 胜率{" "}
-            <span className="stats-accent">{discordWinRate}%</span> ·{" "}
-            {data?.discordQuotes.length ?? 0}
-          </div>
-
-          <div className="pills-row">
-            <button
-              type="button"
-              className={`pill-btn${channelFilter === "all" ? " active" : ""}`}
-              onClick={() => setChannelFilter("all")}
-            >
-              全部频道
-            </button>
-            {channels.map((ch) => (
-              <button
-                key={ch}
-                type="button"
-                className={`pill-btn${channelFilter === ch ? " active" : ""}`}
-                onClick={() => setChannelFilter(ch)}
+          <div className="summary-row">
+            <div className="summary-left">
+              <b>{discordBuyCount}</b> 条已到价 · 共 {data?.discordQuotes.length ?? 0} 条 · 胜率{" "}
+              {discordWinRate}%
+            </div>
+            <label className="channel-select-wrap" aria-label="筛选频道">
+              <select
+                className="channel-select"
+                value={channelFilter}
+                onChange={(e) => setChannelFilter(e.target.value)}
               >
-                <span>{ch}</span>
-                {freshChannels.has(ch) && <FreshDot />}
-              </button>
-            ))}
+                <option value="all">全部频道</option>
+                {channels.map((ch) => (
+                  <option key={ch} value={ch}>
+                    {ch}
+                    {freshChannels.has(ch) ? " ●" : ""}
+                  </option>
+                ))}
+              </select>
+              <svg className="select-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                <polyline points="6 9 12 15 18 9" />
+              </svg>
+            </label>
           </div>
 
-          <div className="pills-row">
+          <div className="seg-control" role="tablist" aria-label="买入状态筛选">
             {(
               [
                 { id: "all", label: "全部" },
@@ -588,7 +633,9 @@ export default function App() {
               <button
                 key={f.id}
                 type="button"
-                className={`pill-btn${discordStatus === f.id ? " active" : ""}`}
+                role="tab"
+                aria-selected={discordStatus === f.id}
+                className={`seg-btn${discordStatus === f.id ? " active" : ""}`}
                 onClick={() => setDiscordStatus(f.id)}
               >
                 {f.label}
@@ -674,16 +721,21 @@ export default function App() {
                                 {isOpen ? "⌄" : "›"}
                               </span>
                               <span className="holding-sym-text">{h.ticker}</span>
-                              {isFreshHoldingChange(h, data?.snapshots ?? [], data?.trades ?? [], todayKey) && <FreshDot />}
+                              {isFreshHoldingChange(
+                                h,
+                                data?.snapshots ?? [],
+                                data?.trades ?? [],
+                                todayKey,
+                              ) && <FreshDot />}
                             </span>
                             <span className="holding-num">
                               {h.shares != null ? h.shares.toLocaleString("en-US") : "—"}
                             </span>
                             <span className="holding-cost">
-                              {h.cost != null ? `$${money(h.cost)}` : "—"}
+                              {h.cost != null ? formatTickerPrice(h.cost, h.ticker) : "—"}
                             </span>
                             <span className="holding-spot">
-                              {h.spot != null ? `$${money(h.spot)}` : "—"}
+                              {h.spot != null ? formatTickerPrice(h.spot, h.ticker) : "—"}
                             </span>
                             <span className={`holding-pnl ${pnlClass}`}>
                               {h.pnlPct != null ? pct(h.pnlPct) : "—"}
@@ -700,7 +752,7 @@ export default function App() {
                           <div className="holding-detail">
                             <div>
                               <strong>{h.name}</strong>
-                              {h.market != null && ` · 市值 $${money(h.market)}`}
+                              {h.market != null && ` · 市值 ${formatTickerPrice(h.market, h.ticker)}`}
                               {h.weight != null && ` · 仓位 ${(h.weight * 100).toFixed(1)}%`}
                               {h.estimated && " · 推算均价"}
                             </div>
@@ -740,15 +792,15 @@ export default function App() {
 
           {activeAuthorGroup && activeAuthorGroup.rows.length > 0 && (
             <>
-              <div className="stats-line">
-                {activeAuthorGroup.rows.length} 笔 · 胜率{" "}
-                <span className="stats-accent">
-                  {Math.round(winRate(activeAuthorGroup.rows) * 100)}%
-                </span>{" "}
-                · 平均 {pct(averageGap(activeAuthorGroup.rows))}
+              <div className="summary-row">
+                <div className="summary-left">
+                  <b>{activeAuthorGroup.rows.length}</b> 笔 · 胜率{" "}
+                  <b>{Math.round(winRate(activeAuthorGroup.rows) * 100)}%</b> · 平均{" "}
+                  {pct(averageGap(activeAuthorGroup.rows))}
+                </div>
               </div>
 
-              <div className="pills-row">
+              <div className="seg-control" role="tablist" aria-label="买入状态筛选">
                 {(
                   [
                     { id: "all", label: "全部" },
@@ -759,7 +811,9 @@ export default function App() {
                   <button
                     key={f.id}
                     type="button"
-                    className={`pill-btn${bloggerStatus === f.id ? " active" : ""}`}
+                    role="tab"
+                    aria-selected={bloggerStatus === f.id}
+                    className={`seg-btn${bloggerStatus === f.id ? " active" : ""}`}
                     onClick={() => setBloggerStatus(f.id)}
                   >
                     {f.label}
