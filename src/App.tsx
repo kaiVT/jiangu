@@ -12,14 +12,13 @@ import {
   groupAuthors,
   hasFreshAuthorHoldings,
   holdingChangeSummary,
+  AUTHOR_ORDER,
   isBannedTicker,
-  isFreshDate,
   isFreshHoldingChange,
   isFreshQuote,
   isNonBuyText,
   pct,
   quoteStatus,
-  shortChannel,
   shortDate,
   todayEtDateKey,
   winRate,
@@ -27,12 +26,10 @@ import {
 
 type ThemePref = "system" | "light" | "dark" | "paper";
 type ResolvedTheme = "light" | "dark" | "paper";
-type DiscordStatusFilter = "all" | "buy" | "wait";
 type BloggerStatusFilter = "all" | "buy" | "wait";
 
 const THEME_KEY = "jiangu_theme_v2";
 const DEFAULT_TAB_KEY = "jiangu_default_tab_v1";
-const HOT_TAB = "本月热门";
 
 function loadThemePref(): ThemePref {
   const saved = localStorage.getItem(THEME_KEY);
@@ -50,8 +47,18 @@ function resolveTheme(pref: ThemePref): ResolvedTheme {
   return "light";
 }
 
+/**
+ * Default tab: a stored blogger stays; anything else (removed tabs, unknown values, nothing stored)
+ * opens the first blogger. Resolved synchronously so the first paint is already right.
+ */
 function loadDefaultTab(): string {
-  return localStorage.getItem(DEFAULT_TAB_KEY) || "Discord";
+  try {
+    const saved = localStorage.getItem(DEFAULT_TAB_KEY);
+    if (saved && AUTHOR_ORDER.includes(saved)) return saved;
+  } catch {
+    // storage unavailable
+  }
+  return AUTHOR_ORDER[0];
 }
 
 function formatSyncTime(date: Date): string {
@@ -99,11 +106,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<string>(loadDefaultTab);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [hotFocusTicker, setHotFocusTicker] = useState<string | null>(null);
 
   const [search, setSearch] = useState("");
-  const [channelFilter, setChannelFilter] = useState("all");
-  const [discordStatus, setDiscordStatus] = useState<DiscordStatusFilter>("all");
   const [bloggerStatus, setBloggerStatus] = useState<BloggerStatusFilter>("all");
 
   const [expandedQuoteId, setExpandedQuoteId] = useState<string | null>(null);
@@ -111,7 +115,6 @@ export default function App() {
   const [expandedHoldingId, setExpandedHoldingId] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const hotScrollRef = useRef<number>(0);
   const settingsTouchStartY = useRef<number | null>(null);
   const settingsHistoryPushed = useRef<boolean>(false);
   const settingsScrollY = useRef<number>(0);
@@ -202,14 +205,6 @@ export default function App() {
     void loadData(false);
   }, [loadData]);
 
-  // Guard: enforce buy-only & no META/SOXX across quotes
-  const cleanDiscordQuotes = useMemo(() => {
-    if (!data) return [];
-    return data.discordQuotes.filter(
-      (q) => !isBannedTicker(q.ticker) && !isNonBuyText(q.direction),
-    );
-  }, [data]);
-
   const cleanBloggerQuotes = useMemo(() => {
     if (!data) return [];
     return data.bloggerQuotes.filter(
@@ -223,33 +218,20 @@ export default function App() {
   }, [data, cleanBloggerQuotes]);
 
   const tabIds = useMemo(() => {
-    return ["Discord", HOT_TAB, ...authorGroups.map((g) => g.id)];
+    return authorGroups.map((g) => g.id);
   }, [authorGroups]);
 
   useEffect(() => {
-    if (data && !tabIds.includes(activeTab)) {
-      setActiveTab("Discord");
+    if (data && tabIds.length && !tabIds.includes(activeTab)) {
+      setActiveTab(tabIds[0]);
     }
   }, [data, tabIds, activeTab]);
 
   const todayKey = useMemo(() => todayEtDateKey(data?.syncedAt ?? new Date()), [data]);
 
-  const monthlyPicks = useMemo(() => {
-    if (!data) return [];
-    return data.discordPicks
-      .filter((p) => !isBannedTicker(p.ticker))
-      .sort((a, b) => b.votes - a.votes || b.dateKey - a.dateKey || a.ticker.localeCompare(b.ticker));
-  }, [data]);
-
   const freshTabs = useMemo(() => {
     const set = new Set<string>();
     if (!data) return set;
-    if (cleanDiscordQuotes.some((q) => isFreshQuote(q, todayKey))) {
-      set.add("Discord");
-    }
-    if (monthlyPicks.some((p) => isFreshDate(p.date, todayKey) || isFreshDate(p.latestDate, todayKey))) {
-      set.add(HOT_TAB);
-    }
     for (const g of authorGroups) {
       const hasFreshQ = g.rows.some((q) => isFreshQuote(q, todayKey));
       const hasFreshH = hasFreshAuthorHoldings(
@@ -264,68 +246,21 @@ export default function App() {
       }
     }
     return set;
-  }, [data, cleanDiscordQuotes, monthlyPicks, authorGroups, todayKey]);
-
-  const channels = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const q of cleanDiscordQuotes) {
-      const sc = shortChannel(q.channel);
-      counts.set(sc, (counts.get(sc) ?? 0) + 1);
-    }
-    return [...counts.entries()]
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "zh"))
-      .map(([name]) => name);
-  }, [cleanDiscordQuotes]);
-
-  const freshChannels = useMemo(() => {
-    const set = new Set<string>();
-    for (const q of cleanDiscordQuotes) {
-      if (isFreshQuote(q, todayKey)) {
-        set.add(shortChannel(q.channel));
-      }
-    }
-    return set;
-  }, [cleanDiscordQuotes, todayKey]);
+  }, [data, authorGroups, todayKey]);
 
   const searchQuery = search.trim().toLowerCase();
   const isSearchMode = searchOpen || Boolean(searchQuery);
 
   const searchResults = useMemo(() => {
     if (!searchQuery) return [];
-    const all = [...cleanDiscordQuotes, ...cleanBloggerQuotes];
+    const all = cleanBloggerQuotes;
     return all
       .filter((q) => {
-        const hay = `${q.ticker} ${q.name} ${q.author} ${q.channel} ${shortChannel(q.channel)} ${q.direction} ${cleanDisplayNote(q.note, q.author ? "spoken" : "discord").full}`.toLowerCase();
+        const hay = `${q.ticker} ${q.name} ${q.author} ${q.direction} ${cleanDisplayNote(q.note).full}`.toLowerCase();
         return hay.includes(searchQuery);
       })
       .sort((a, b) => b.dateKey - a.dateKey || a.ticker.localeCompare(b.ticker));
-  }, [cleanDiscordQuotes, cleanBloggerQuotes, searchQuery]);
-
-  const hotFocusQuotes = useMemo(() => {
-    if (!hotFocusTicker) return [];
-    const upper = hotFocusTicker.toUpperCase();
-    return [...cleanDiscordQuotes, ...cleanBloggerQuotes]
-      .filter((q) => q.ticker.toUpperCase() === upper)
-      .sort((a, b) => b.dateKey - a.dateKey);
-  }, [hotFocusTicker, cleanDiscordQuotes, cleanBloggerQuotes]);
-
-  const discordFiltered = useMemo(() => {
-    return cleanDiscordQuotes.filter((q) => {
-      if (channelFilter !== "all" && shortChannel(q.channel) !== channelFilter) return false;
-      if (discordStatus === "buy" && q.tone !== "buy" && q.tone !== "strong") return false;
-      if (discordStatus === "wait" && q.tone !== "wait") return false;
-      return true;
-    });
-  }, [cleanDiscordQuotes, channelFilter, discordStatus]);
-
-  const discordBuyCount = useMemo(
-    () => cleanDiscordQuotes.filter((q) => q.tone === "buy" || q.tone === "strong").length,
-    [cleanDiscordQuotes],
-  );
-  const discordWinRate = useMemo(
-    () => Math.round(winRate(cleanDiscordQuotes) * 100),
-    [cleanDiscordQuotes],
-  );
+  }, [cleanBloggerQuotes, searchQuery]);
 
   const activeAuthorGroup = useMemo(
     () => authorGroups.find((g) => g.id === activeTab) ?? null,
@@ -333,14 +268,14 @@ export default function App() {
   );
 
   const activeHoldings: Holding[] = useMemo(() => {
-    if (!data || activeTab === "Discord" || activeTab === HOT_TAB) return [];
+    if (!data) return [];
     return (data.holdingsBook[activeTab] ?? []).filter(
       (h) => !isBannedTicker(h.ticker) && (h.shares == null || h.shares > 0),
     );
   }, [data, activeTab]);
 
   const activeHoldingsHasFresh = useMemo(() => {
-    if (!data || activeTab === "Discord" || activeTab === HOT_TAB) return false;
+    if (!data) return false;
     return hasFreshAuthorHoldings(
       activeTab,
       activeHoldings,
@@ -362,22 +297,10 @@ export default function App() {
   const renderQuoteRow = (q: Quote, showSourceInSub: boolean) => {
     const expanded = expandedQuoteId === q.id;
     const status = quoteStatus(q);
-    const isDiscord = !q.author;
-    const ch = isDiscord && q.channel ? shortChannel(q.channel) : "";
     const parts: string[] = [];
     if (showSourceInSub) {
-      if (isDiscord) {
-        parts.push("Discord");
-        if (ch) parts.push(ch);
-        if (q.votes && q.votes > 1) parts.push(`${q.votes}人`);
-      } else {
-        parts.push(q.author);
-        if (q.direction) parts.push(q.direction);
-      }
-    } else if (isDiscord) {
-      if (q.name && q.name !== q.ticker) parts.push(q.name);
-      if (q.votes && q.votes > 1) parts.push(`${q.votes}人`);
-      if (ch && channelFilter === "all") parts.push(ch);
+      parts.push(q.author);
+      if (q.direction) parts.push(q.direction);
     } else {
       parts.push(q.direction || q.name);
     }
@@ -386,10 +309,7 @@ export default function App() {
     // #6: every list shows the buy point only; the add price lives in the detail and is never passed off as one
     const subPrice = q.buy != null ? `买点 ${formatTickerPrice(q.buy, q.ticker)}` : q.add != null ? "暂无买点" : "";
 
-    const { summary: cleanNote, hasRaw } = cleanDisplayNote(
-      q.note,
-      isDiscord ? "discord" : "spoken",
-    );
+    const { summary: cleanNote, hasRaw } = cleanDisplayNote(q.note);
 
     return (
       <div key={q.id} className="quote-item">
@@ -425,12 +345,6 @@ export default function App() {
                   <span className="detail-v">{formatTickerPrice(q.buy, q.ticker)}</span>
                 </div>
               )}
-              {isDiscord && q.latest != null && (q.buy == null || Math.abs(q.latest - q.buy) > 0.001) && (
-                <div className="detail-kv">
-                  <span className="detail-k">最新买入价</span>
-                  <span className="detail-v">{formatTickerPrice(q.latest, q.ticker)}</span>
-                </div>
-              )}
               {q.add != null && (
                 <div className="detail-kv">
                   <span className="detail-k">加仓价</span>
@@ -441,18 +355,6 @@ export default function App() {
                 <span className="detail-k">涨跌</span>
                 <span className="detail-v">{pct(q.gap)}</span>
               </div>
-              {isDiscord && ch && (
-                <div className="detail-kv">
-                  <span className="detail-k">来源频道</span>
-                  <span className="detail-v">{ch}</span>
-                </div>
-              )}
-              {q.latestWho && (
-                <div className="detail-kv">
-                  <span className="detail-k">最近提及</span>
-                  <span className="detail-v">{q.latestWho}</span>
-                </div>
-              )}
             </div>
 
             {cleanNote && <div className="detail-note">{cleanNote}</div>}
@@ -582,7 +484,7 @@ export default function App() {
               ref={searchInputRef}
               type="text"
               className="search-input"
-              placeholder="全站搜索代码、公司、博主或频道"
+              placeholder="全站搜索代码、公司或博主"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -622,7 +524,6 @@ export default function App() {
                 className={`tab-btn${activeTab === tab ? " active" : ""}`}
                 onClick={() => {
                   setActiveTab(tab);
-                  setHotFocusTicker(null);
                   setHoldingsOpen(false);
                   setExpandedQuoteId(null);
                   setExpandedHoldingId(null);
@@ -656,123 +557,6 @@ export default function App() {
           ) : (
             <div className="state-box">输入股票代码、公司名或博主名开始全站搜索</div>
           )}
-        </main>
-      ) : activeTab === HOT_TAB ? (
-        <main>
-          {hotFocusTicker ? (
-            <>
-              <div className="hot-back-bar">
-                <button
-                  type="button"
-                  className="hot-back-btn"
-                  onClick={() => {
-                    setHotFocusTicker(null);
-                    setTimeout(() => window.scrollTo(0, hotScrollRef.current), 0);
-                  }}
-                >
-                  ‹ 返回本月热门
-                </button>
-                <span className="hot-back-title">{hotFocusTicker}</span>
-              </div>
-              {renderDateGroups(hotFocusQuotes, true)}
-            </>
-          ) : (
-            <>
-              <div className="summary-row">
-                <div className="summary-left">
-                  按本月推荐人数排序 · 共 <b>{monthlyPicks.length}</b> 只买入标的
-                </div>
-              </div>
-              {monthlyPicks.length === 0 ? (
-                <div className="state-box">暂无本月热门数据</div>
-              ) : (
-                <div className="hot-list">
-                  {monthlyPicks.map((pick, idx) => {
-                    const isFresh =
-                      isFreshDate(pick.date, todayKey) || isFreshDate(pick.latestDate, todayKey);
-                    return (
-                      <button
-                        key={pick.id}
-                        type="button"
-                        className="hot-row"
-                        onClick={() => {
-                          hotScrollRef.current = window.scrollY;
-                          setHotFocusTicker(pick.ticker);
-                          window.scrollTo(0, 0);
-                        }}
-                      >
-                        <span className={`hot-rank${idx < 3 ? " top" : ""}`}>{idx + 1}</span>
-                        <div className="hot-main">
-                          <div className="quote-ticker">
-                            <span>{pick.ticker}</span>
-                            {isFresh && <FreshDot />}
-                          </div>
-                          <div className="quote-sub">
-                            {pick.name && pick.name !== pick.ticker ? `${pick.name} · ` : ""}
-                            买点 {formatTickerPrice(pick.buy, pick.ticker)}
-                          </div>
-                        </div>
-                        <div className="hot-right">
-                          <div className="hot-votes">{pick.votes}人</div>
-                          <div className="hot-spot">现价 {formatTickerPrice(pick.spot, pick.ticker)}</div>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </>
-          )}
-        </main>
-      ) : activeTab === "Discord" ? (
-        <main>
-          <div className="summary-row">
-            <div className="summary-left">
-              <b>{discordBuyCount}</b> 条已到价 · 共 {cleanDiscordQuotes.length} 条 · 胜率{" "}
-              {discordWinRate}%
-            </div>
-            <label className="channel-select-wrap" aria-label="筛选频道">
-              <select
-                className="channel-select"
-                value={channelFilter}
-                onChange={(e) => setChannelFilter(e.target.value)}
-              >
-                <option value="all">全部频道</option>
-                {channels.map((ch) => (
-                  <option key={ch} value={ch}>
-                    {ch}
-                    {freshChannels.has(ch) ? " ●" : ""}
-                  </option>
-                ))}
-              </select>
-              <svg className="select-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
-                <polyline points="6 9 12 15 18 9" />
-              </svg>
-            </label>
-          </div>
-
-          <div className="seg-control" role="tablist" aria-label="买入状态筛选">
-            {(
-              [
-                { id: "all", label: "全部" },
-                { id: "buy", label: "到价" },
-                { id: "wait", label: "等待" },
-              ] as const
-            ).map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                role="tab"
-                aria-selected={discordStatus === f.id}
-                className={`seg-btn${discordStatus === f.id ? " active" : ""}`}
-                onClick={() => setDiscordStatus(f.id)}
-              >
-                {f.label}
-              </button>
-            ))}
-          </div>
-
-          {renderDateGroups(discordFiltered, false)}
         </main>
       ) : (
         <main>

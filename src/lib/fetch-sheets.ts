@@ -1,24 +1,17 @@
 import {
   BLOGGER_SHEET_ID,
-  DISCORD_SHEET_ID,
-  DISCORD_TAB_NAME,
   HOLDING_SHEETS,
   type Holding,
-  type Pick,
   type Quote,
   type SnapshotRow,
   type Trade,
   parseHoldingsCsv,
   parseLaoliCsv,
-  parseSheetCsv,
   parseSnapshotsCsv,
   parseTradesCsv,
-  quotesFromDiscord,
 } from "./sheet";
 
 export type LiveSheetData = {
-  discordPicks: Pick[];
-  discordQuotes: Quote[];
   bloggerQuotes: Quote[];
   holdingsBook: Record<string, Holding[]>;
   snapshots: SnapshotRow[];
@@ -51,12 +44,7 @@ async function fetchCsv(url: string, label: string, warnings: string[]): Promise
 export async function fetchAllLiveSheets(_forceBust = false): Promise<LiveSheetData> {
     const warnings: string[] = [];
 
-  const [discordCsv, bloggerCsv, snapshotsCsv, tradesCsv, ...holdingCsvs] = await Promise.all([
-    fetchCsv(
-      gvizUrl(DISCORD_SHEET_ID, `sheet=${encodeURIComponent(DISCORD_TAB_NAME)}`),
-      "Discord推荐表",
-      warnings,
-    ),
+  const [bloggerCsv, snapshotsCsv, tradesCsv, ...holdingCsvs] = await Promise.all([
     fetchCsv(gvizUrl(BLOGGER_SHEET_ID, "gid=0"), "博主推荐表", warnings),
     fetchCsv(
       gvizUrl(BLOGGER_SHEET_ID, `sheet=${encodeURIComponent("快照历史")}`),
@@ -77,8 +65,6 @@ export async function fetchAllLiveSheets(_forceBust = false): Promise<LiveSheetD
     ),
   ]);
 
-  const discordPicks = parseSheetCsv(discordCsv);
-  const discordQuotes = quotesFromDiscord(discordPicks);
   const bloggerQuotes = parseLaoliCsv(bloggerCsv);
   const snapshots = parseSnapshotsCsv(snapshotsCsv);
   const trades = parseTradesCsv(tradesCsv);
@@ -89,8 +75,6 @@ export async function fetchAllLiveSheets(_forceBust = false): Promise<LiveSheetD
   });
 
   return {
-    discordPicks,
-    discordQuotes,
     bloggerQuotes,
     holdingsBook,
     snapshots,

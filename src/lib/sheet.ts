@@ -1,5 +1,3 @@
-export const DISCORD_SHEET_ID = "1j34zVwrXqcbnO37O3gAOPSV_GKHKnaQ2w6k3Hq-C-nY";
-export const DISCORD_TAB_NAME = "股票推荐列表";
 export const BLOGGER_SHEET_ID = "1y2q5dPzHQpUh6IyjdvDbg_NEjeRiATvg6bQ6gLBIoTU";
 
 export const HOLDING_SHEETS = [
@@ -15,7 +13,8 @@ export const HOLDING_SHEETS = [
   { id: "观察站", tab: "持仓-观察站", gid: "" },
 ] as const;
 
-const AUTHOR_ORDER = [
+/** Tab order of the blogger pages; the first entry is the default tab. */
+export const AUTHOR_ORDER: readonly string[] = [
   "老李",
   "NaNa",
   "美投君",
@@ -68,30 +67,7 @@ export function isBuyDirection(direction: string): boolean {
   return !EXCLUDED_DIRECTION_RE.test(withoutNegatedSell(text));
 }
 
-export type Zone = "买入" | "等待";
 export type Tone = "strong" | "buy" | "wait";
-
-export type Pick = {
-  id: string;
-  ticker: string;
-  name: string;
-  buy: number;
-  votes: number;
-  primary: string;
-  channel: string;
-  community: string;
-  date: string;
-  dateKey: number;
-  people: string[];
-  note: string;
-  spot: number;
-  zone: Zone;
-  notion: string;
-  latest: number | null;
-  latestDate: string;
-  latestWho: string;
-  gap: number;
-};
 
 export type Quote = {
   id: string;
@@ -104,18 +80,11 @@ export type Quote = {
   date: string;
   dateKey: number;
   gap: number;
-  hint: string;
   note: string;
   href: string;
   hrefLabel: string;
   author: string;
   direction: string;
-  channel: string;
-  latest?: number | null;
-  latestDate?: string;
-  latestWho?: string;
-  opened?: string;
-  votes?: number;
 };
 
 export type Holding = {
@@ -202,21 +171,6 @@ export function shortDate(value: string): string {
   return `${month}/${day}/${String(year).slice(2)}`;
 }
 
-function splitPeople(value: string): string[] {
-  return value
-    .split(/[,，、]/)
-    .map((part) => part.trim())
-    .filter(Boolean);
-}
-
-function splitSymbol(stock: string): { ticker: string; name: string } {
-  const parts = stock.split("·").map((part) => part.trim());
-  if (parts.length >= 2 && parts[0]) {
-    return { ticker: parts[0], name: parts.slice(1).join(" · ") };
-  }
-  return { ticker: stock.trim(), name: stock.trim() };
-}
-
 export function parseCsv(text: string): string[][] {
   const rows: string[][] = [];
   let row: string[] = [];
@@ -287,100 +241,13 @@ function returnFraction(value: string | undefined): number | null {
   return Number.isFinite(num) ? num : null;
 }
 
-export function parseSheetCsv(raw: string): Pick[] {
-  const rows = parseCsv(raw);
-  const headerIndex = rows.findIndex((row) =>
-    row.some((cell) => cell.trim() === "股票"),
-  );
-  if (headerIndex < 0) return [];
-  const header = rows[headerIndex].map((cell) => cell.trim());
-  const at = (name: string) => header.indexOf(name);
-  const stockAt = at("股票");
-  const buyAt = at("推荐最低买入价位");
-  const votesAt = at("推荐人数");
-  const primaryAt = at("推荐人");
-  const channelAt = at("频道");
-  const dateAt = at("日期");
-  const peopleAt = at("所有推荐人");
-  const noteAt = at("备注");
-  const spotAt = at("现价");
-  const zoneAt = at("买入状态");
-  const notionAt = at("Notion链接");
-  const latestAt = at("最新买入价");
-  const latestDateAt = at("最新买入日期");
-  const latestWhoAt = at("最新买入人");
-  if (stockAt < 0 || buyAt < 0 || spotAt < 0) return [];
-
-  const picks: Pick[] = [];
-  for (const row of rows.slice(headerIndex + 1)) {
-    const stock = row[stockAt]?.trim();
-    if (!stock) continue;
-    const zoneText = (row[zoneAt] ?? "").trim();
-    if (zoneText.includes("不跟踪") || zoneText.includes("已并入")) continue;
-    const { ticker, name } = splitSymbol(stock);
-    if (isBannedTicker(ticker) || isBannedTicker(stock)) continue;
-    const buy = asNumber(row[buyAt]);
-    const spot = asNumber(row[spotAt]);
-    if (!Number.isFinite(buy) || !Number.isFinite(spot)) continue;
-    const zone: Zone = zoneText.includes("买入") ? "买入" : "等待";
-    const channel = row[channelAt]?.trim() || "—";
-    const primary = row[primaryAt]?.trim() || "—";
-    const date = row[dateAt]?.trim() || "";
-    const pick: Pick = {
-      id: ticker,
-      ticker,
-      name,
-      buy,
-      votes: Math.max(0, Math.round(asNumber(row[votesAt]) || 0)),
-      primary,
-      channel,
-      community: channel.split("/")[0]?.trim() || channel,
-      date,
-      dateKey: dateKey(date),
-      people: splitPeople(row[peopleAt]?.trim() || primary),
-      note: row[noteAt]?.trim() || "",
-      spot,
-      zone,
-      notion: row[notionAt]?.trim() || "",
-      latest: latestAt >= 0 ? optionalNumber(row[latestAt]) : null,
-      latestDate: latestDateAt >= 0 ? row[latestDateAt]?.trim() || "" : "",
-      latestWho: latestWhoAt >= 0 ? row[latestWhoAt]?.trim() || "" : "",
-      gap: buy > 0 ? (spot - buy) / buy : 0,
-    };
-    picks.push(pick);
-  }
-  return picks;
+export function shortDirection(value: string): string {
+  return value.trim().split(/[（(]/)[0]?.trim() ?? "";
 }
 
-export function quotesFromDiscord(picks: Pick[]): Quote[] {
-  return picks.map((pick) => {
-    const latestKey = dateKey(pick.latestDate);
-    const newer = Boolean(pick.latestDate) && latestKey > pick.dateKey;
-    return {
-      id: `discord|${pick.ticker}`,
-      ticker: pick.ticker,
-      name: pick.name,
-      spot: pick.spot,
-      buy: pick.buy,
-      add: null,
-      tone: pick.zone === "买入" ? "buy" : "wait",
-      date: newer ? pick.latestDate : pick.date,
-      dateKey: newer ? latestKey : pick.dateKey,
-      opened: newer ? pick.date : "",
-      gap: pick.gap,
-      hint: pick.votes > 1 ? `${pick.votes}人` : "",
-      note: pick.note,
-      href: pick.notion,
-      hrefLabel: "记录",
-      author: "",
-      direction: "",
-      channel: pick.channel,
-      latest: pick.latest,
-      latestDate: pick.latestDate,
-      latestWho: pick.latestWho,
-      votes: pick.votes,
-    };
-  });
+export function authorRank(id: string): number {
+  const index = AUTHOR_ORDER.indexOf(id);
+  return index === -1 ? AUTHOR_ORDER.length : index;
 }
 
 export function shortAuthor(name: string): string {
@@ -396,31 +263,6 @@ export function shortAuthor(name: string): string {
   if (/cm/i.test(value)) return "CM美股";
   if (/money or life|\bml\b/i.test(value)) return "ML美股";
   return value.replace(/[（(].*$/, "").trim() || value;
-}
-
-export function shortChannel(channel: string): string {
-  const room = channel.split("/")[1]?.trim() ?? channel;
-  const name = room
-    .replace(/^[^0-9A-Za-z\u4e00-\u9fff]+/u, "")
-    .replace(/[【】]/g, "");
-  if (channel.includes("风筝")) return "风筝";
-  if (name.includes("副账户")) return "副账户";
-  if (name.includes("主账户")) return "主账户";
-  if (name.includes("股票投资")) return "股票投资";
-  if (name.includes("免费提示")) return "免费提示";
-  if (name.includes("讨论")) return "讨论区";
-  if (name.includes("盈")) return "盈亏榜";
-  if (name.includes("精华")) return "精华";
-  return name || channel;
-}
-
-export function shortDirection(value: string): string {
-  return value.trim().split(/[（(]/)[0]?.trim() ?? "";
-}
-
-export function authorRank(id: string): number {
-  const index = AUTHOR_ORDER.indexOf(id);
-  return index === -1 ? AUTHOR_ORDER.length : index;
 }
 
 export function parseLaoliCsv(raw: string): Quote[] {
@@ -476,13 +318,11 @@ export function parseLaoliCsv(raw: string): Quote[] {
       date,
       dateKey: dateKey(date),
       gap: returned ?? (ref && ref > 0 ? (spot - ref) / ref : 0),
-      hint: "",
       note: saidAt >= 0 ? row[saidAt]?.trim() ?? "" : "",
       href: row[urlAt]?.trim() ?? "",
       hrefLabel: "视频",
       author,
       direction: shortDirection(rawDir),
-      channel: "",
     });
   });
   return calls;
@@ -799,120 +639,15 @@ function cleanSpoken(original: string): string {
 const INTERNAL_AUDIT_ONLY_RE =
   /(截图|画面|快照|抓取|Yahoo|推算|核算|按\s*Kai|不跟踪|未写|不记|Chat\s*History|条记录|转写|未核实|复核|不写入)/i;
 
-/** Discord log: turn each entry into 「月/日 谁："原话"」; anything that is only bookkeeping is dropped. */
-function cleanDiscordLog(original: string): string {
-  const segments: string[] = [];
-  let buf = "";
-  let inQuote = false;
-  for (const ch of original.replace(/https?:\/\/\S+/gi, "")) {
-    if (ch === '"') inQuote = !inQuote;
-    if (!inQuote && /[;；|\r\n]/.test(ch)) {
-      segments.push(buf);
-      buf = "";
-    } else buf += ch;
-  }
-  segments.push(buf);
-
-  const out: string[] = [];
-  let lastDay = "";
-  for (const seg of segments) {
-    const text = seg.trim();
-    if (!text) continue;
-    const iso = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-    if (iso) lastDay = `${Number(iso[2])}/${Number(iso[3])}`;
-    const short = text.match(/^(\d{1,2})\/(\d{1,2})(?=\s)/);
-    if (short) lastDay = `${Number(short[1])}/${Number(short[2])}`;
-    const day = iso || short || /^[^"]{0,16}\d{1,2}:\d{2}/.test(text) ? lastDay : "";
-    const push = (line: string) => {
-      if (line && !out.includes(line)) out.push(line);
-    };
-    const split = text.match(/([\d.]+)\s*按.*?的\s*1\s*拆\s*(\d+)\s*调整为\s*([\d.]+)/);
-    if (split) {
-      push(`${split[1]} 是拆股前价格，1 拆 ${split[2]} 后约 ${split[3]}`);
-      continue;
-    }
-    if (!text.includes('"')) {
-      const plan = unquotedPlan(text);
-      if (plan) push(day ? `${day} ${plan}` : plan);
-      continue;
-    }
-    const quoteRe = /([^"]*)"([^"]+)"/g;
-    let match: RegExpExecArray | null;
-    let who = "";
-    while ((match = quoteRe.exec(text))) {
-      const before = match[1];
-      const name = speakerName(before);
-      if (name) who = name;
-      if (/发布人不确定/.test(text)) continue;
-      const tail = unquotedPlan(text.slice(quoteRe.lastIndex).split('"')[0]);
-      const said = dropClauses(
-        dropInternalParens(match[2].replace(/^\(re:[^)]*\)\s*/i, "").replace(/;?\s*owner replied.*$/i, "")),
-      );
-      if (!said || /^(买入|卖出|挂单)[｜|]|^挂单通知|成交均价|成交后持仓|条件买入/.test(said)) continue;
-      const head = [day, who].filter(Boolean).join(" ");
-      push(`${head ? `${head}：` : ""}「${said}」${tail ? `，${tail}` : ""}`);
-    }
-  }
-  return out.join("\n");
-}
-
-/** Buy plan, reason or key level that the sheet noted without quotation marks. */
-const PLAN_RE = /(买|加仓|补仓|建仓|开仓|入场|参与|挂单|支撑|止损|防守|目标|回调|再加|入場|買|參與|目標|回調|\d\s*加|抄底|低吸)/;
-
-/** Why to buy, or a level that only appears in a plan. Worth showing even without a price or inside a trade log. */
-const REASON_RE = /(理由|因为|(?<!不)看好|逻辑|低估|估值|基本面|护城河|前景|支撑|支撐|止损|止損|目标|目標|下次加仓|再加|看涨|看漲)/;
-
-function unquotedPlan(raw: string): string {
-  const isTradeLog = /实盘记录|操作日志|副账户|主账户|IBKR/.test(raw);
-  const text = raw
-    .replace(/[（(][^（）()]*(?:财经观察站|风筝议会|美股交易室)[^（）()]*[）)]/g, "：")
-    .replace(/在?(?:财经观察站|风筝议会|美股交易室)\s*\/\s*[^\s，,：:]+/g, "：")
-    .replace(/recommendation[:：]|@everyone/gi, "")
-    .replace(/^\s*(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}\/\d{1,2}(?=\s))/, "")
-    .replace(/\d{1,2}:\d[\dx](?:\/\d{1,2}:\d{2})*|\b(?:EST|EDT|ET|UTC)\b/g, "")
-    .replace(/（[^（）]*）|\([^()]*\)/g, (m) =>
-      /\d/.test(m) && PLAN_RE.test(m) && !INTERNAL_RE.test(m) ? m : "",
-    )
-    .replace(/^[\s、,，：:]+/, "")
-    .replace(/：\s*(?:实盘)?[：:]?\s*/g, "：");
-  const kept = (text.match(/[^，,。；;]+[，,。；;]*/g) ?? []).filter(
-    (part) => !PLAN_AUDIT_RE.test(part) && (!isTradeLog || REASON_RE.test(part)),
-  );
-  const body = kept.join("");
-  if (!REASON_RE.test(body) && !(/\d/.test(body) && PLAN_RE.test(body))) return "";
-  return dropClauses(kept.join("")).replace(/[，,、；;\s]+$/, "").replace(/,/g, "，").replace(/\(/g, "（").replace(/\)/g, "）");
-}
-
-/** Bookkeeping that can sit next to an unquoted plan. 限价挂单 is part of the plan, so it stays. */
-const PLAN_AUDIT_RE =
-  /(原最低|最低价|最低档|新最低|条记录|现价[:：]|Yahoo|抓取|截图|快照|未改|不变|未变|计入|原帖|并入|合并|推断|推算|未知推荐人|消息未写)/i;
-
-function speakerName(before: string): string {
-  let text = before
-    .replace(/^[\s、,，)）(（]+/, "")
-    .replace(/^\d{4}-\d{1,2}-\d{1,2}/, "")
-    .replace(/#\d{4}\b/, "")
-    .replace(/（[^）]*）|\([^)]*\)/g, "")
-    .replace(/(?:\d{1,2}[:：]\d[\dx](?:\/\d{1,2}:\d{2})*|\b(?:EST|EDT|ET|UTC)\b)/g, " ")
-    .trim();
-  text = text.split(/[、,，]/).pop()?.trim() ?? "";
-  // "Name在频道…" / "Name 财经观察站/频道…"
-  text = text.split(/在(?:财经|风筝|美股|闲谈|股票|社区)/)[0].trim();
-  text = text.replace(/\s+(?:财经观察站|风筝议会|美股交易室)\s*\/.*$/, "").trim();
-  text = text.replace(/[:：]+$/, "").replace(/答$/, "").trim();
-  if (!text || text.length > 24 || /条件买入|精华摘要|根据上文/.test(text) || INTERNAL_RE.test(text) || /[@\d]{3,}/.test(text)) return "";
-  return text;
-}
-
 const noteCache = new Map<string, CleanNote>();
 
-export function cleanDisplayNote(raw: string, source: "discord" | "spoken" = "spoken"): CleanNote {
+export function cleanDisplayNote(raw: string): CleanNote {
   const original = (raw || "").trim();
   if (!original) return { summary: "", full: "", hasRaw: false };
-  const key = `${source}|${original}`;
+  const key = original;
   const hit = noteCache.get(key);
   if (hit) return hit;
-  const full = source === "discord" ? cleanDiscordLog(original) : cleanSpoken(original);
+  const full = cleanSpoken(original);
   const result = finishNote(original, full);
   noteCache.set(key, result);
   return result;
@@ -1093,7 +828,7 @@ export function isFreshDate(
 }
 
 export function isFreshQuote(quote: Quote, todayKey = todayEtDateKey()): boolean {
-  return isFreshDate(quote.date, todayKey) || isFreshDate(quote.latestDate, todayKey);
+  return isFreshDate(quote.date, todayKey);
 }
 
 export function isFreshHoldingChange(
