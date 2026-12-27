@@ -3,3 +3,4 @@ dist/
 shots/
 tsconfig.tsbuildinfo
 .DS_Store
+verify-evidence/
