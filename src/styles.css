@@ -73,6 +73,7 @@
 html,
 body {
   margin: 0;
+  overflow-anchor: none;
   padding: 0;
   background: var(--bg);
   color: var(--text);
@@ -123,6 +124,10 @@ body {
 }
 
 .sync-text {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   border: none;
   background: transparent;
   padding: 0;
@@ -614,6 +619,17 @@ body {
   font-size: 12px;
   color: var(--text-faint);
 }
+/* Buy-price text: at least 4.5:1 contrast in the light and paper themes */
+:root .quote-subprice,
+[data-theme="light"] .quote-subprice {
+  color: #707682;
+}
+[data-theme="paper"] .quote-subprice {
+  color: #756c5f;
+}
+[data-theme="dark"] .quote-subprice {
+  color: var(--text-faint);
+}
 
 .quote-status {
   margin-top: 2px;
@@ -1030,4 +1046,141 @@ body {
 
 .holding-detail-kv {
   margin-bottom: 6px;
+}
+
+/* ---- Round 2 (#8): touch targets >= 44x44 without changing visual size ---- */
+.sync-icon {
+  flex: none;
+  opacity: 0.85;
+}
+.sync-icon.spinning,
+.sync-icon.spinning {
+  animation: sync-spin 0.8s linear infinite;
+}
+@keyframes sync-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.sync-text::after {
+  content: "";
+  position: absolute;
+  left: -8px;
+  right: -8px;
+  top: 50%;
+  height: 44px;
+  transform: translateY(-50%);
+}
+
+.top-actions .icon-btn::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  height: 44px;
+  width: 44px;
+  transform: translateY(-50%);
+}
+.top-actions .icon-btn {
+  position: relative;
+}
+/* Split the 4px gap between the two buttons so their hit areas touch but never overlap */
+.top-actions .icon-btn:first-child::after {
+  right: -2px;
+}
+.top-actions .icon-btn:last-child::after {
+  left: -2px;
+}
+
+.channel-select-wrap::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 44px;
+  transform: translateY(-50%);
+}
+
+.seg-control {
+  position: relative;
+}
+.seg-btn {
+  position: relative;
+}
+.seg-btn::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 44px;
+  transform: translateY(-50%);
+}
+
+.detail-link {
+  position: relative;
+}
+.detail-link::after {
+  content: "";
+  position: absolute;
+  left: -10px;
+  right: -10px;
+  top: 50%;
+  height: 44px;
+  min-width: 44px;
+  transform: translateY(-50%);
+}
+
+/* #11: stop / target / support from 「目标价/止损」, visible as soon as the row expands */
+.detail-levels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  margin: 0 0 8px;
+}
+.level-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  max-width: 100%;
+}
+.level-k {
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.level-v {
+  color: var(--text);
+  font-weight: 600;
+}
+.level-chip.broken .level-k {
+  color: var(--red);
+}
+.level-wording {
+  flex: 1 1 100%;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.level-wording .level-k {
+  margin-right: 6px;
+}
+
+/* All sheets failed to load: the empty-state box becomes a retry button */
+button.load-failed {
+  display: block;
+  width: calc(100% - 40px);
+  margin-left: 20px;
+  margin-right: 20px;
+  border: none;
+  cursor: pointer;
+  font: inherit;
+  color: var(--accent);
 }

@@ -1,11 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BLOGGER_META } from "./lib/bloggers";
 import { fetchAllLiveSheets, type LiveSheetData } from "./lib/fetch-sheets";
 import {
   type Holding,
   type Quote,
   averageGap,
+  buildTickerNames,
+  normalizeSearch,
+  tickerSearchNames,
   cleanDisplayNote,
+  dropLevelsInReason,
+  parseKeyLevels,
   holdingPlans,
   holdingQuote,
   formatTickerPrice,
@@ -26,7 +31,26 @@ import {
 
 type ThemePref = "system" | "light" | "dark" | "paper";
 type ResolvedTheme = "light" | "dark" | "paper";
-type BloggerStatusFilter = "all" | "buy" | "wait";
+type StatusFilter = "all" | "buy" | "wait" | "up";
+type BloggerStatusFilter = StatusFilter;
+
+type OverlaySnapshot = {
+  jgDepth: number;
+  jgSettings?: boolean;
+  jgDetail?: string | null;
+};
+
+function readSnapshot(): OverlaySnapshot {
+  const st = window.history.state as OverlaySnapshot | null;
+  if (st && typeof st === "object" && typeof st.jgDepth === "number") return st;
+  return { jgDepth: 0 };
+}
+
+/** Which segment a row belongs to; follows the same rule as its status label. */
+function segmentOf(q: Quote): "buy" | "wait" | "up" {
+  const kind = quoteStatus(q).kind;
+  return kind === "buy" ? "buy" : kind === "up" ? "up" : "wait";
+}
 
 const THEME_KEY = "jiangu_theme_v2";
 const DEFAULT_TAB_KEY = "jiangu_default_tab_v1";
@@ -76,10 +100,13 @@ function groupByDate(
 ): { dateLabel: string; dateKey: number; rows: Quote[] }[] {
   const map = new Map<string, { dateLabel: string; dateKey: number; rows: Quote[] }>();
   for (const row of rows) {
-    const base = row.date ? shortDate(row.date) : "未知日期";
-    const label = row.dateKey === todayKey ? `今天 · ${base}` : base;
-    const key = `${row.dateKey}|${label}`;
-    const bucket = map.get(key) ?? { dateLabel: label, dateKey: row.dateKey, rows: [] };
+    // Rows without a usable date go to a last group instead of showing 「未知日期」
+    const dated = Boolean(row.date && row.dateKey);
+    const base = dated ? shortDate(row.date) : "日期待补";
+    const label = dated && row.dateKey === todayKey ? `今天 · ${base}` : base;
+    const groupKey = dated ? row.dateKey : -1;
+    const key = `${groupKey}|${label}`;
+    const bucket = map.get(key) ?? { dateLabel: label, dateKey: groupKey, rows: [] };
     bucket.rows.push(row);
     map.set(key, bucket);
   }
@@ -109,6 +136,10 @@ export default function App() {
 
   const [search, setSearch] = useState("");
   const [bloggerStatus, setBloggerStatus] = useState<BloggerStatusFilter>("all");
+  const [refreshDone, setRefreshDone] = useState(false);
+  const refreshDoneTimer = useRef<number | null>(null);
+  // Manual refresh failed while earlier data is still shown
+  const [refreshFailed, setRefreshFailed] = useState(false);
 
   const [expandedQuoteId, setExpandedQuoteId] = useState<string | null>(null);
   const [holdingsOpen, setHoldingsOpen] = useState(false);
@@ -118,10 +149,18 @@ export default function App() {
   const settingsTouchStartY = useRef<number | null>(null);
   const settingsHistoryPushed = useRef<boolean>(false);
   const settingsScrollY = useRef<number>(0);
+  const searchScrollY = useRef<number | null>(null);
+  const expandAnchor = useRef<{ id: string; top: number; bottom: number } | null>(null);
+  const detailScrollY = useRef<number>(0);
 
   // We restore scroll ourselves; the browser's own restoration jumps to the top on history.back()
   useEffect(() => {
     if ("scrollRestoration" in window.history) window.history.scrollRestoration = "manual";
+    // A reload keeps the previous history.state. No overlay is open after a fresh load, so a
+    // stale detail/settings entry would make the next open reuse it (replaceState) and the
+    // back button would then lose the list scroll position. Reset it synchronously on load.
+    const st = readSnapshot();
+    if (st.jgDepth || st.jgDetail || st.jgSettings) window.history.replaceState({ jgDepth: 0 }, "");
   }, []);
 
   // Sync theme with system preference when set to "system"
@@ -144,17 +183,15 @@ export default function App() {
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     if (!settingsHistoryPushed.current) {
-      window.history.pushState({ jianguSettings: true }, "");
+      const cur = readSnapshot();
+      window.history.pushState(
+        { ...cur, jgDepth: cur.jgDepth + 1, jgSettings: true } satisfies OverlaySnapshot,
+        "",
+      );
       settingsHistoryPushed.current = true;
     }
-    const onPopState = () => {
-      settingsHistoryPushed.current = false;
-      setSettingsOpen(false);
-    };
-    window.addEventListener("popstate", onPopState);
     return () => {
       document.body.style.overflow = prevOverflow;
-      window.removeEventListener("popstate", onPopState);
       // Put the list back exactly where it was, including after the async history.back()
       const y = settingsScrollY.current;
       const restore = () => window.scrollTo(0, y);
@@ -171,8 +208,135 @@ export default function App() {
     setSettingsOpen(false);
     if (settingsHistoryPushed.current) {
       settingsHistoryPushed.current = false;
-      window.history.back();
+      if (readSnapshot().jgSettings) window.history.back();
     }
+  }, []);
+
+  // One popstate handler for every overlay: settings and an expanded detail.
+  // The entry we land on says what should be open, so back never leaves a stray state.
+  useEffect(() => {
+    const onPopState = () => {
+      const st = readSnapshot();
+      if (!st.jgSettings) settingsHistoryPushed.current = false;
+      setSettingsOpen(Boolean(st.jgSettings));
+      const detail = st.jgDetail ?? null;
+      setExpandedQuoteId((prev) => {
+        // Closed by browser back / swipe: return to the scroll position where it was opened
+        if (prev && !detail) {
+          const y = detailScrollY.current;
+          window.scrollTo(0, y);
+          requestAnimationFrame(() => window.scrollTo(0, y));
+        }
+        return detail;
+      });
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  /** Open a detail: one history entry; switching straight to another row reuses it. */
+  const toggleQuote = useCallback((id: string, row: HTMLElement) => {
+    // Keep any temporary top space while the user opens/closes rows: removing it here would
+    // move the tapped row. It is absorbed on scroll, or dropped when the view changes.
+    const r = row.getBoundingClientRect();
+    expandAnchor.current = { id, top: r.top, bottom: r.bottom };
+    const st = readSnapshot();
+    if (expandedQuoteId === id) {
+      setExpandedQuoteId(null);
+      if (st.jgDetail) window.history.back();
+      return;
+    }
+    if (st.jgDetail) {
+      window.history.replaceState({ ...st, jgDetail: id } satisfies OverlaySnapshot, "");
+    } else {
+      detailScrollY.current = window.scrollY;
+      window.history.pushState(
+        { ...st, jgDepth: st.jgDepth + 1, jgDetail: id } satisfies OverlaySnapshot,
+        "",
+      );
+    }
+    setExpandedQuoteId(id);
+  }, [expandedQuoteId]);
+
+  // Temporary top space added by the #9 correction when the page could not scroll further up
+  const anchorPad = useRef(0);
+  const setAnchorPad = (px: number) => {
+    anchorPad.current = px > 0.5 ? px : 0;
+    const main = document.querySelector<HTMLElement>("main");
+    if (main) main.style.paddingTop = anchorPad.current ? `${anchorPad.current}px` : "";
+  };
+  /** Drop the temporary top space when leaving the current view (tab, search, filter). */
+  const clearAnchorPad = () => {
+    if (!anchorPad.current) return;
+    const pad = anchorPad.current;
+    setAnchorPad(0);
+    window.scrollBy(0, -pad);
+  };
+
+  // Once the page has scrolled far enough down that the temporary space is off-screen
+  // (scrollY >= pad), remove it and shift scrollY by the same amount: nothing visible moves.
+  useEffect(() => {
+    const onScroll = () => {
+      const pad = anchorPad.current;
+      if (!pad || window.scrollY < pad - 0.5) return;
+      setAnchorPad(0);
+      window.scrollBy(0, -pad);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+
+  // #9: keep the tapped row where it was when another row's detail above it collapses.
+  // Runs before paint, so there is no visible flash; browser scroll anchoring is disabled.
+  useLayoutEffect(() => {
+    const a = expandAnchor.current;
+    if (!a) return;
+    expandAnchor.current = null;
+    const el = document.querySelector<HTMLElement>(
+      `[data-quote-id="${CSS.escape(a.id)}"] > .quote-row`,
+    );
+    if (!el) return;
+    const now = el.getBoundingClientRect();
+    const delta = now.top - a.top;
+    if (Math.abs(delta) > 0.5) {
+      const y0 = window.scrollY;
+      window.scrollBy(0, delta);
+      const moved = window.scrollY - y0;
+      // Near the top of the page the correction can run out of scroll room (scrollY would go
+      // below 0). Make up the missing distance with temporary space above the list, so the
+      // tapped row still stays where it was. The space goes away on the next tap.
+      const missing = delta - moved;
+      if (delta < 0 && missing < -0.5) {
+        setAnchorPad(anchorPad.current - missing);
+        window.scrollBy(0, missing);
+      } else if (delta > 0 && anchorPad.current > 0) {
+        // Content grew above the row while temporary space is present: give the space back first
+        const give = Math.min(anchorPad.current, delta - moved);
+        if (give > 0.5) {
+          setAnchorPad(anchorPad.current - give);
+          window.scrollBy(0, -give);
+        }
+      }
+    }
+    // Only if the row was already partly hidden before the tap, reveal it with minimal scrolling
+    const stickyBottom = document.querySelector(".top-sticky")?.getBoundingClientRect().bottom ?? 0;
+    const vh = window.innerHeight;
+    const wasHidden = a.top < stickyBottom - 0.5 || a.bottom > vh + 0.5;
+    if (!wasHidden) return;
+    const r = el.getBoundingClientRect();
+    if (r.top < stickyBottom) window.scrollBy(0, r.top - stickyBottom);
+    else if (r.bottom > vh && r.top > stickyBottom) window.scrollBy(0, Math.min(r.bottom - vh, r.top - stickyBottom));
+  }, [expandedQuoteId]);
+
+  // Any view change drops the temporary top space so it never leaks onto another tab/search/filter.
+  useLayoutEffect(() => {
+    clearAnchorPad();
+  }, [activeTab, searchOpen, bloggerStatus]);
+
+  /** Leave the current list view (tab switch): drop our overlay entries without leaving the site. */
+  const dropOverlays = useCallback(() => {
+    const st = readSnapshot();
+    if (st.jgDepth > 0 && !st.jgSettings) window.history.go(-st.jgDepth);
   }, []);
 
   useEffect(() => {
@@ -181,18 +345,32 @@ export default function App() {
     }
   }, [searchOpen]);
 
+
   const handleSetDefaultTab = (tab: string) => {
     setDefaultTab(tab);
     localStorage.setItem(DEFAULT_TAB_KEY, tab);
   };
 
   const loadData = useCallback(async (forceBust = false) => {
-    if (forceBust) setRefreshing(true);
-    else setLoading(true);
+    if (forceBust) {
+      setRefreshing(true);
+      setRefreshDone(false);
+      setRefreshFailed(false);
+    } else setLoading(true);
     setError(null);
     try {
       const live = await fetchAllLiveSheets(forceBust);
-      setData(live);
+      // Every sheet failed: keep showing data already on screen, otherwise show the retry message
+      setData((prev) => (live.loadFailed && prev && !prev.loadFailed ? prev : live));
+      if (forceBust && live.loadFailed) {
+        // Keep the previous data and its real timestamp; never claim 「已更新」
+        setRefreshFailed(true);
+      } else if (forceBust) {
+        setRefreshFailed(false);
+        setRefreshDone(true);
+        if (refreshDoneTimer.current) window.clearTimeout(refreshDoneTimer.current);
+        refreshDoneTimer.current = window.setTimeout(() => setRefreshDone(false), 1800);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "拉取 Google Sheet 失败");
     } finally {
@@ -249,23 +427,49 @@ export default function App() {
   }, [data, authorGroups, todayKey]);
 
   const searchQuery = search.trim().toLowerCase();
+  const needle = normalizeSearch(search);
+  // Names known per ticker (alias table + names used anywhere in the sheets for that ticker)
+  const tickerNames = useMemo(
+    () => buildTickerNames(cleanBloggerQuotes, data?.holdingsBook ?? {}),
+    [cleanBloggerQuotes, data],
+  );
   const isSearchMode = searchOpen || Boolean(searchQuery);
+
+  // Cancelling search puts the list back where it was before search opened
+  const wasSearchMode = useRef(false);
+  useLayoutEffect(() => {
+    if (wasSearchMode.current && !isSearchMode && searchScrollY.current != null) {
+      const y = searchScrollY.current;
+      searchScrollY.current = null;
+      window.scrollTo(0, y);
+    }
+    wasSearchMode.current = isSearchMode;
+  }, [isSearchMode]);
 
   const searchResults = useMemo(() => {
     if (!searchQuery) return [];
     const all = cleanBloggerQuotes;
     return all
       .filter((q) => {
-        const hay = `${q.ticker} ${q.name} ${q.author} ${q.direction} ${cleanDisplayNote(q.note).full}`.toLowerCase();
-        return hay.includes(searchQuery);
+        const hay = normalizeSearch(
+          `${q.ticker} ${q.name} ${q.author} ${q.direction} ${cleanDisplayNote(q.note).full} ${tickerSearchNames(tickerNames, q.ticker).join(" ")}`,
+        );
+        return hay.includes(needle);
       })
       .sort((a, b) => b.dateKey - a.dateKey || a.ticker.localeCompare(b.ticker));
-  }, [cleanBloggerQuotes, searchQuery]);
+  }, [cleanBloggerQuotes, searchQuery, needle, tickerNames]);
 
   const activeAuthorGroup = useMemo(
     () => authorGroups.find((g) => g.id === activeTab) ?? null,
     [authorGroups, activeTab],
   );
+
+  const bloggerSegCounts = useMemo(() => {
+    const rows = activeAuthorGroup?.rows ?? [];
+    const c = { all: rows.length, buy: 0, wait: 0, up: 0 };
+    for (const q of rows) c[segmentOf(q)] += 1;
+    return c;
+  }, [activeAuthorGroup]);
 
   const activeHoldings: Holding[] = useMemo(() => {
     if (!data) return [];
@@ -288,8 +492,7 @@ export default function App() {
   const bloggerFiltered = useMemo(() => {
     if (!activeAuthorGroup) return [];
     return activeAuthorGroup.rows.filter((q) => {
-      if (bloggerStatus === "buy" && q.tone !== "buy" && q.tone !== "strong") return false;
-      if (bloggerStatus === "wait" && q.tone !== "wait") return false;
+      if (bloggerStatus !== "all" && segmentOf(q) !== bloggerStatus) return false;
       return true;
     });
   }, [activeAuthorGroup, bloggerStatus]);
@@ -307,16 +510,26 @@ export default function App() {
     const subtitle = parts.join(" · ");
 
     // #6: every list shows the buy point only; the add price lives in the detail and is never passed off as one
-    const subPrice = q.buy != null ? `买点 ${formatTickerPrice(q.buy, q.ticker)}` : q.add != null ? "暂无买点" : "";
+    // #6: buy point first; a row with only an add price shows that price, named 加仓; no price at all -> 暂无买点
+    const subPrice =
+      q.buy != null
+        ? `买点 ${formatTickerPrice(q.buy, q.ticker)}`
+        : q.add != null
+          ? `加仓 ${formatTickerPrice(q.add, q.ticker)}`
+          : "暂无买点";
 
     const { summary: cleanNote, hasRaw } = cleanDisplayNote(q.note);
+    const keyLevels = q.levels
+      ? dropLevelsInReason(parseKeyLevels(q.levels, q.ticker, q.spot), cleanNote)
+      : { levels: [], wording: [] };
 
     return (
-      <div key={q.id} className="quote-item">
+      <div key={q.id} className="quote-item" data-quote-id={q.id}>
         <button
           type="button"
           className="quote-row"
-          onClick={() => setExpandedQuoteId(expanded ? null : q.id)}
+          aria-expanded={expanded}
+          onClick={(e) => toggleQuote(q.id, e.currentTarget)}
         >
           <div className="quote-main">
             <div className="quote-ticker">
@@ -356,6 +569,23 @@ export default function App() {
                 <span className="detail-v">{pct(q.gap)}</span>
               </div>
             </div>
+
+            {(keyLevels.levels.length > 0 || keyLevels.wording.length > 0) && (
+              <div className="detail-levels">
+                {keyLevels.levels.map((lv) => (
+                  <span key={`${lv.label}|${lv.value}`} className={`level-chip${lv.broken ? " broken" : ""}`}>
+                    <span className="level-k">{lv.broken ? `已跌破${lv.label}` : lv.label}</span>
+                    <span className="level-v">{lv.value}</span>
+                  </span>
+                ))}
+                {keyLevels.wording.map((w) => (
+                  <div key={w} className="level-wording">
+                    <span className="level-k">目标价/止损</span>
+                    {w}
+                  </div>
+                ))}
+              </div>
+            )}
 
             {cleanNote && <div className="detail-note">{cleanNote}</div>}
 
@@ -414,15 +644,39 @@ export default function App() {
       <header className="top-bar">
         <div className="brand-group">
           <h1 className="brand-title">荐股</h1>
-          {data && (
+          {data && !data.loadFailed && (
             <button
               type="button"
               className="sync-text"
               title="点击重新拉取实时 Google Sheet"
+              aria-label="刷新数据"
               disabled={refreshing}
               onClick={() => void loadData(true)}
             >
-              {refreshing ? "更新中…" : `${formatSyncTime(data.syncedAt)} 更新`}
+              <svg
+                className={`sync-icon${refreshing ? " spinning" : ""}`}
+                width="12"
+                height="12"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <polyline points="21 4 21 10 15 10" />
+                <path d="M20.5 14.5A8.5 8.5 0 1 1 18 5.3L21 8" />
+              </svg>
+              <span aria-live="polite">
+                {refreshing
+                  ? "更新中…"
+                  : refreshFailed
+                    ? "刷新失败，点此重试"
+                    : refreshDone
+                      ? `已更新 ${formatSyncTime(data.syncedAt)}`
+                      : `${formatSyncTime(data.syncedAt)} 更新`}
+              </span>
             </button>
           )}
         </div>
@@ -433,12 +687,14 @@ export default function App() {
             aria-label="搜索"
             onClick={() => {
               // The bar is reachable mid-list now, so start search results from the top
-              if (!isSearchMode) window.scrollTo(0, 0);
-              setSearchOpen((v) => {
-                const next = !v;
-                if (!next) setSearch("");
-                return next;
-              });
+              if (!isSearchMode) {
+                searchScrollY.current = window.scrollY;
+                window.scrollTo(0, 0);
+                setSearchOpen(true);
+              } else {
+                setSearch("");
+                setSearchOpen(false);
+              }
             }}
           >
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
@@ -523,6 +779,7 @@ export default function App() {
                 type="button"
                 className={`tab-btn${activeTab === tab ? " active" : ""}`}
                 onClick={() => {
+                  dropOverlays();
                   setActiveTab(tab);
                   setHoldingsOpen(false);
                   setExpandedQuoteId(null);
@@ -560,7 +817,7 @@ export default function App() {
         </main>
       ) : (
         <main>
-          {bloggerMeta && (
+          {bloggerMeta && !data?.loadFailed && (
             <div className="blogger-card">
               <div
                 className="blogger-avatar"
@@ -720,9 +977,13 @@ export default function App() {
                 {(
                   [
                     { id: "all", label: "全部" },
-                    { id: "buy", label: "开仓买入" },
+                    { id: "buy", label: "到价" },
                     { id: "wait", label: "等待" },
-                  ] as const
+                    { id: "up", label: "已涨" },
+                  ].filter((f) => f.id !== "up" || bloggerSegCounts.up > 0 || bloggerStatus === "up") as {
+                    id: StatusFilter;
+                    label: string;
+                  }[]
                 ).map((f) => (
                   <button
                     key={f.id}
@@ -742,9 +1003,14 @@ export default function App() {
           )}
 
           {(!activeAuthorGroup || activeAuthorGroup.rows.length === 0) &&
-            activeHoldings.length === 0 && (
+            activeHoldings.length === 0 &&
+            (data?.loadFailed ? (
+              <button type="button" className="state-box load-failed" onClick={() => void loadData(false)}>
+                加载失败，点此重试
+              </button>
+            ) : (
               <div className="state-box">暂无推荐或持仓数据</div>
-            )}
+            ))}
         </main>
       )}
 

@@ -50,7 +50,7 @@ const NEGATION_FILLER = "(?:任何|急着|急于|现在|目前|此时|立即|立
 
 /** "不建议清仓", "不要卖出或做空", "清仓不需要": the sell word is negated, so it is not a sell call. */
 const NEGATED_SELL_RE = new RegExp(
-  `${NEGATION}${NEGATION_FILLER}${SELL_TERM}(?:(?:或者?|、|和|及|也?${NEGATION})${NEGATION_FILLER}${SELL_TERM})*` +
+  `${NEGATION}${NEGATION_FILLER}${SELL_TERM}(?:(?:或者?|、|和|及|\/|／|也?${NEGATION})${NEGATION_FILLER}${SELL_TERM})*` +
     `|${SELL_TERM}(?:不需要|没必要|没有必要)(?=$|[，,。；;！!）)\\s])` +
     `|\\b(?:do not|don'?t|not|never|no need to)\\s+(?:sell|short)\\b(?:\\s+or\\s+(?:sell|short)\\b)?`,
   "gi",
@@ -61,10 +61,47 @@ function withoutNegatedSell(text: string): string {
   return text.replace(NEGATED_SELL_RE, "");
 }
 
+/** Direction head: the text before the first bracket or clause break. */
+export function directionHead(direction: string): string {
+  return direction.trim().split(/[（(;；，,：:]/)[0]?.trim() ?? "";
+}
+
+const BUY_HEAD_RE = /^(做多|买入|加仓|买回|开仓|补仓|建仓|挂单买入|挂单|看多|buy|long)/i;
+const NON_BUY_HEAD_RE = /^(卖出|卖掉|减仓|清仓|平仓|做空|观望|看空|看淡|止盈|sell|short|hold|watch|avoid)/i;
+/** A buy plan that was cancelled, withdrawn or voided is no longer a buy opportunity. */
+const VOIDED_PLAN_RE = /(已取消|取消了|已撤单|撤单|已撤销|作废|失效)/;
+/** Buying an inverse / short ETF is a bearish bet, not a buy opportunity on the underlying. */
+const INVERSE_BEARISH_RE = /(反向|做空|看空)[^；;）)]*(ETF|etf)|ETF[^；;）)]*(反向|做空)/;
+
+/**
+ * Judge a 方向 by its head (#10): 做多/买入/加仓/买回/开仓/挂单买入/看多… is a buy opportunity
+ * whatever past sells, later trimming or sell puts the explanation mentions.
+ * Heads such as 卖出/减仓/清仓/做空/观望/看空/看淡 stay hidden, as do cancelled or voided plans
+ * and 做多 of an inverse ETF described as bearish.
+ */
 export function isBuyDirection(direction: string): boolean {
   const text = direction.trim();
   if (!text) return true;
+  const head = directionHead(text);
+  if (NON_BUY_HEAD_RE.test(head)) return false;
+  if (BUY_HEAD_RE.test(head)) {
+    if (VOIDED_PLAN_RE.test(text)) return false;
+    if (INVERSE_BEARISH_RE.test(text)) return false;
+    return true;
+  }
   return !EXCLUDED_DIRECTION_RE.test(withoutNegatedSell(text));
+}
+
+/**
+ * "卖出…150 sell put…愿在150接货": a put was sold to buy at that price, nothing was bought.
+ * Returns the willingness wording (e.g. 愿在 150 接货) so the row never reads as already bought.
+ */
+export function putAssignmentWillingness(direction: string): string | null {
+  const text = direction.trim();
+  if (!/put/i.test(text) || /被行权/.test(text)) return null;
+  const m = text.match(/愿(?:意)?在\s*([0-9]+(?:\.[0-9]+)?)\s*(?:美元)?\s*接货/);
+  if (!m) return null;
+  return "愿在 " + m[1] + " 接货";
 }
 
 export type Tone = "strong" | "buy" | "wait";
@@ -85,6 +122,8 @@ export type Quote = {
   hrefLabel: string;
   author: string;
   direction: string;
+  /** Raw 「目标价/止损」 column (blogger rows). */
+  levels?: string;
 };
 
 export type Holding = {
@@ -285,6 +324,7 @@ export function parseLaoliCsv(raw: string): Quote[] {
   const directionAt = at("方向");
   const saidAt = at("原话摘要");
   const returnAt = at("收益%(至今)");
+  const levelsAt = at("目标价/止损");
   if (tickerAt < 0 || spotAt < 0) return [];
 
   const calls: Quote[] = [];
@@ -299,11 +339,14 @@ export function parseLaoliCsv(raw: string): Quote[] {
     const add = optionalNumber(row[addAt]);
     const ref = buy ?? add;
     const signal = (row[signalAt] ?? "").trim().toLowerCase();
-    const tone: Tone = signal.includes("super")
-      ? "strong"
-      : signal === "buy"
-        ? "buy"
-        : "wait";
+    const willing = putAssignmentWillingness(rawDir);
+    const tone: Tone = willing
+      ? "wait"
+      : signal.includes("super")
+        ? "strong"
+        : signal === "buy"
+          ? "buy"
+          : "wait";
     const date = row[dateAt]?.trim() ?? "";
     const author = shortAuthor(authorAt >= 0 ? row[authorAt] ?? "" : "老李");
     const returned = returnAt >= 0 ? returnFraction(row[returnAt]) : null;
@@ -322,7 +365,8 @@ export function parseLaoliCsv(raw: string): Quote[] {
       href: row[urlAt]?.trim() ?? "",
       hrefLabel: "视频",
       author,
-      direction: shortDirection(rawDir),
+      direction: willing ?? shortDirection(rawDir),
+      levels: levelsAt >= 0 ? row[levelsAt]?.trim() ?? "" : "",
     });
   });
   return calls;
@@ -866,4 +910,473 @@ export function currencySymbol(ticker: string): string {
 
 export function formatTickerPrice(value: number, ticker: string): string {
   return `${currencySymbol(ticker)}${money(value)}`;
+}
+
+// ---- Missing dates -----------------------------------------------------------
+function csvCell(value: string): string {
+  return /[",\n\r]/.test(value) ? '"' + value.replace(/"/g, '""') + '"' : value;
+}
+
+/**
+ * GViz drops some text-typed dates. Recover them from the export copy of the same tab,
+ * matching rows by content (every column except the date). A row is only filled when every
+ * export row with the same content agrees on one date and no dated GViz row shares that content.
+ * Anything ambiguous is left empty and shown under 「日期待补」.
+ */
+export function fillMissingDates(primaryCsv: string, exportCsv: string): string {
+  if (!primaryCsv || !exportCsv) return primaryCsv;
+  try {
+    const rows = parseCsv(primaryCsv);
+    const headerIndex = rows.findIndex((row) => row.some((cell) => cell.trim() === "Ticker"));
+    if (headerIndex < 0) return primaryCsv;
+    const header = rows[headerIndex].map((cell) => cell.trim());
+    const dateAt = header.indexOf("Date");
+    if (dateAt < 0) return primaryCsv;
+    const key = (row: string[]) =>
+      header.map((_, i) => (i === dateAt ? "" : (row[i] ?? "").trim())).join("\u0001");
+
+    const exported = parseCsv(exportCsv);
+    const exportHeaderIndex = exported.findIndex((row) => row.some((cell) => cell.trim() === "Ticker"));
+    if (exportHeaderIndex < 0) return primaryCsv;
+    const exportHeader = exported[exportHeaderIndex].map((cell) => cell.trim());
+    if (exportHeader.indexOf("Date") !== dateAt || exportHeader[0] !== header[0]) return primaryCsv;
+    const candidates = new Map<string, Set<string>>();
+    for (const row of exported.slice(exportHeaderIndex + 1)) {
+      const date = (row[dateAt] ?? "").trim();
+      if (!dateKey(date)) continue;
+      const k = key(row);
+      const set = candidates.get(k) ?? new Set<string>();
+      set.add(date);
+      candidates.set(k, set);
+    }
+    const datedPrimary = new Set<string>();
+    for (const row of rows.slice(headerIndex + 1)) {
+      if ((row[dateAt] ?? "").trim()) datedPrimary.add(key(row));
+    }
+    let changed = false;
+    const out = rows.map((row, index) => {
+      if (index <= headerIndex || (row[dateAt] ?? "").trim()) return row;
+      const k = key(row);
+      const set = candidates.get(k);
+      if (!set || set.size !== 1 || datedPrimary.has(k)) return row;
+      const next = row.slice();
+      while (next.length <= dateAt) next.push("");
+      next[dateAt] = [...set][0];
+      changed = true;
+      return next;
+    });
+    if (!changed) return primaryCsv;
+    return out.map((row) => row.map(csvCell).join(",")).join("\n");
+  } catch {
+    return primaryCsv;
+  }
+}
+
+
+
+// ---- Key levels from 「目标价/止损」 (#11) ---------------------------------------
+export type KeyLevel = { label: string; value: string; broken?: boolean };
+export type KeyLevels = { levels: KeyLevel[]; wording: string[] };
+
+const N = String.raw`\d+(?:\.\d+)?`;
+const RANGE = String.raw`(${N})(?:\s*[–\-~]\s*(${N}))?`;
+/** Not followed by a unit that makes the number something other than a price. */
+const NOT_UNIT = String.raw`(?![\d.])(?!\s*(?:%|％|股|倍|年|月|日|号|MA|EMA|周|天|万|亿|点|美元?亿))`;
+
+function price(ticker: string, a: string, b?: string | null, approx?: boolean, suffix?: string | null): string {
+  const cur = currencySymbol(ticker);
+  let body = b ? `${cur}${a}–${cur}${b}` : `${cur}${a}`;
+  if (approx) body = `约 ${body}`;
+  if (suffix) body = `${body} ${suffix}`;
+  return body;
+}
+
+const LEVEL_INTERNAL_RE = /转写|疑误听|误听|截图|画面|网盘|https?:|字幕|Kai|可能\d|拆股前/i;
+
+function stripNoise(text: string): string {
+  return text
+    .replace(/[（(][^（）()]*?(?:转写|疑误听|误听)[^（）()]*?[)）]/g, "")
+    .replace(/[（(]\s*[)）]/g, "")
+    .trim();
+}
+
+function clauses(text: string): string[] {
+  return text
+    .split(/[；;。\n]|\/(?=\s*(?:止损|目标|支撑|压力|第二|未给|无))|[，,](?=\s*(?:止损|目标(?!仓位)|支撑|反弹目标))|(?<=[止损目标支撑]\s?\d[\d.]*)[，,](?=\s*目标)/)
+    .map((c) => c.trim())
+    .filter(Boolean);
+}
+
+/** Price-like numbers in a clause: not dates, MA periods, %, share counts, PE, costs. */
+function priceNumbers(clause: string): number[] {
+  const out: number[] = [];
+  // "155/148" lists prices; "11/5" or "12/18" are dates
+  const dateSlash = (a: string, b: string) =>
+    !a.includes(".") && !b.includes(".") && Number(a) >= 1 && Number(a) <= 12 && Number(b) >= 1 && Number(b) <= 31;
+  const re = new RegExp(`(?<![\d.])(${N})${NOT_UNIT}`, "g");
+  for (const m of clause.matchAll(re)) {
+    const before = clause.slice(Math.max(0, m.index! - 8), m.index!);
+    const after = clause.slice(m.index! + m[1].length);
+    const next = after.match(/^\/(\d+(?:\.\d+)?)/);
+    const prev = before.match(/(\d+(?:\.\d+)?)\/$/);
+    if (next && dateSlash(m[1], next[1])) continue;
+    if (prev && dateSlash(prev[1], m[1])) continue;
+    if (/(成本|均价|发行价|PE|目标仓位)[^，,；;]{0,4}$/i.test(before)) continue;
+    if (/^\s*(?:年|月)/.test(clause.slice(m.index! + m[1].length))) continue;
+    out.push(Number(m[1]));
+  }
+  return out;
+}
+
+/** Clauses that are about positions, costs, other instruments or say no level was given. */
+const SKIP_RE =
+  /(未给|无止损|无目标|未报|不完整|目标仓位|\d\s*股|成本|均价|发行价|持有\d|(?<!加仓)(?<!加)仓位|\bPE\b|市盈|期权|put|call|权利金|行权|拆股|合并价|失效点|减仓窗口|估值|收益率?|盈利|现金|画面|前\d+大|主账户|OTHER|未填作|填作加仓价)/i;
+
+const STOP_WORD = "止损|停止做多";
+const LEVEL_WORD_RE = /止损|目标|支撑|压力|阻力|卖|减仓|买|区间|震荡|箱体|以下|以上|附近|看\d/;
+
+/** A price or price range, optionally followed by more prices separated by "/" (「399/400」, 「430/475-495」). */
+const SLASH_MORE = String.raw`((?:\s*\/\s*${N}(?:\s*[–\-~]\s*${N})?${NOT_UNIT})*)`;
+
+function slashParts(ticker: string, tail: string | undefined): string {
+  if (!tail) return "";
+  const out: string[] = [];
+  const re = new RegExp(`\\/\\s*(${N})(?:\\s*[–\\-~]\\s*(${N}))?`, "g");
+  for (const m of tail.matchAll(re)) out.push(price(ticker, m[1], m[2]));
+  return out.length ? ` / ${out.join(" / ")}` : "";
+}
+
+export function parseKeyLevels(raw: string | undefined, ticker: string, spot?: number | null): KeyLevels {
+  const levels: KeyLevel[] = [];
+  const wording: string[] = [];
+  if (!raw || !raw.trim()) return { levels, wording };
+  // Numbers far away from this stock's price belong to another instrument (e.g. QQQ levels on SOXL)
+  const foreign = (nums: number[]) =>
+    Boolean(spot && spot > 0 && nums.length && nums.every((n) => n > spot * 4 || n < spot / 4));
+  const seen = new Set<string>();
+  const add = (label: string, value: string, broken = false) => {
+    const key = `${label}|${value}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    levels.push(broken ? { label, value, broken } : { label, value });
+  };
+
+  for (const clause of clauses(stripNoise(raw))) {
+    let matched = false;
+    // End of the last labelled level matched in this clause; text after it may hold more levels
+    let matchedEnd = 0;
+    const mark = (m: RegExpMatchArray) => {
+      matched = true;
+      matchedEnd = Math.max(matchedEnd, (m.index ?? 0) + m[0].length);
+    };
+    const negated = /未给|无止损|未报|不完整|没有/.test(clause);
+
+    if (!negated) {
+      const stopRes = [
+        new RegExp(
+          `止损(?:位)?(?:\\/[^：:，,；;\\d]{1,4})?\\s*[：:]?\\s*(?:任何一天)?\\s*(?:收盘)?\\s*(?:有效)?\\s*(?:破|跌破|跌穿|击穿)?\\s*(?:了)?\\s*(?:阳线)?\\s*(约)?\\s*${RANGE}${NOT_UNIT}${SLASH_MORE}`,
+        ),
+        new RegExp(`(?:破|跌破|跌穿|击穿)\\s*(?:了)?\\s*(约)?\\s*${RANGE}${NOT_UNIT}${SLASH_MORE}\\s*(?:就)?\\s*(?:${STOP_WORD})`),
+      ];
+      for (const re of stopRes) {
+        const m = clause.match(re);
+        if (m) {
+          add("止损", price(ticker, m[2], m[3], Boolean(m[1])) + slashParts(ticker, m[4]));
+          mark(m);
+          break;
+        }
+      }
+    }
+
+    const tgt = clause.match(
+      new RegExp(`(?:反弹)?目标(?!仓位)\\s*[：:]?\\s*(?:上看|先看|反弹)?\\s*(约)?\\s*${RANGE}${NOT_UNIT}${SLASH_MORE}\\s*(以上|以下)?`),
+    );
+    if (tgt && !/未给目标|无目标/.test(clause.slice(Math.max(0, tgt.index! - 3), tgt.index! + 2))) {
+      add("目标", price(ticker, tgt[2], tgt[3], Boolean(tgt[1]), tgt[5]) + slashParts(ticker, tgt[4]));
+      mark(tgt);
+    }
+
+    const broken = clause.match(new RegExp(`跌破\\s*(约)?\\s*${RANGE}${NOT_UNIT}${SLASH_MORE}\\s*(?:的)?\\s*(?:强)?支撑`));
+    if (broken) {
+      add("支撑", price(ticker, broken[2], broken[3], Boolean(broken[1])) + slashParts(ticker, broken[4]), true);
+      mark(broken);
+    } else {
+      const sup =
+        clause.match(new RegExp(`支撑(?:位)?\\s*[：:]?\\s*(?:区间)?\\s*(约)?\\s*${RANGE}${NOT_UNIT}${SLASH_MORE}`)) ??
+        null;
+      const supBefore = clause.match(new RegExp(`${RANGE}${NOT_UNIT}${SLASH_MORE}\\s*(?:附近)?\\s*(?:为|有)\\s*(?:强)?支撑`));
+      if (sup && !/支撑位分批|各个支撑位/.test(clause)) {
+        add("支撑", price(ticker, sup[2], sup[3], Boolean(sup[1])) + slashParts(ticker, sup[4]));
+        mark(sup);
+      } else if (supBefore) {
+        add("支撑", price(ticker, supBefore[1], supBefore[2]) + slashParts(ticker, supBefore[3]));
+        mark(supBefore);
+      }
+    }
+
+    // Resistance: 「压力171」, 「173–186为压力」
+    const res =
+      clause.match(new RegExp(`(?:压力|阻力)(?:位|区)?\\s*[：:]?\\s*(?:初步|强)?\\s*(约)?\\s*${RANGE}${NOT_UNIT}${SLASH_MORE}`)) ?? null;
+    const resBefore = clause.match(new RegExp(`${RANGE}${NOT_UNIT}${SLASH_MORE}\\s*(?:附近)?\\s*(?:为|是)\\s*(?:强)?(?:压力|阻力)`));
+    const resNums: number[] = [];
+    if (res && priceNumbers(res[0]).length) {
+      add("压力", price(ticker, res[2], res[3], Boolean(res[1])) + slashParts(ticker, res[4]));
+      resNums.push(...priceNumbers(res[0]));
+      mark(res);
+      // More resistance levels listed after the first: 「压力35–37(初步)、40–47(强)」, 「上方压力273–287、295–313」
+      const tail = clause.slice((res.index ?? 0) + res[0].length);
+      const more = new RegExp(`^\s*(?:[（(][^）)]*[)）])?\s*[、，,]\s*(?:强|初步)?\s*(?:压力|阻力)?(?:位|区)?\s*${RANGE}${NOT_UNIT}`);
+      let rest = tail;
+      let mm: RegExpMatchArray | null;
+      while ((mm = rest.match(more))) {
+        add("压力", price(ticker, mm[1], mm[2]));
+        resNums.push(...[mm[1], mm[2]].filter(Boolean).map(Number));
+        rest = rest.slice(mm[0].length);
+      }
+    } else if (resBefore) {
+      add("压力", price(ticker, resBefore[1], resBefore[2]) + slashParts(ticker, resBefore[3]));
+      mark(resBefore);
+    }
+
+    if (matched) {
+      // Follow-up levels later in the same clause: 「初步目标60，再看65–67」, 「站稳可反弹至828」, 「下周有望冲430–450」
+      const rest = clause.slice(matchedEnd);
+      const follow = new RegExp(
+        `(再看|再冲|反弹至|反弹到|有望冲|冲击|上看|上冲|涨到)\\s*(约)?\\s*${RANGE}${NOT_UNIT}${SLASH_MORE}`,
+        "g",
+      );
+      for (const m of rest.matchAll(follow)) {
+        const nums = [m[3], m[4]].filter(Boolean).map(Number);
+        if (foreign(nums)) continue;
+        // 「冲击660概率不大」 is a likelihood remark, not a level
+        const after = rest.slice((m.index ?? 0) + m[0].length, (m.index ?? 0) + m[0].length + 8);
+        if (/^[^，,；;]{0,4}概率\s*(?:很)?(?:小|不大|低)/.test(after)) continue;
+        const value = price(ticker, m[3], m[4], Boolean(m[2])) + slashParts(ticker, m[5]);
+        if (m[1] === "再看") add("目标", value);
+        else wording.push(`${m[1]}${m[2] ?? ""}${m[3]}${m[4] ? `–${m[4]}` : ""}`);
+      }
+      // Other price remarks in a matched clause (「缺口85」, 「强压力590–600」) stay as wording
+      for (const piece of clause.split(/[，,、]/).map((x) => x.trim()).filter(Boolean)) {
+        const pn = priceNumbers(piece);
+        if (!pn.length || foreign(pn)) continue;
+        if (SKIP_RE.test(piece) || LEVEL_INTERNAL_RE.test(piece)) continue;
+        if (/(QQQ|SPY|标普|纳指|大盘)/.test(piece)) continue;
+        if (recordsExecutedSale(piece)) continue;
+        if (/概率\s*(?:很)?(?:小|不大|低)/.test(piece)) continue;
+        const known = new Set<number>([
+          ...levels.flatMap((l) => (l.value.match(/\d+(?:\.\d+)?/g) ?? []).map(Number)),
+          ...wording.flatMap((w) => (w.match(/\d+(?:\.\d+)?/g) ?? []).map(Number)),
+        ]);
+        if (pn.every((n) => known.has(n))) continue;
+        // The piece that produced a labelled level: don't repeat that level as wording
+        if (/(止损|目标(?!仓位)|支撑|压力|阻力)/.test(piece) && pn.some((n) => known.has(n))) continue;
+        if (/^(?:止损|目标|支撑)/.test(piece) && pn.every((n) => known.has(n))) continue;
+        wording.push(piece.replace(/[，,]$/, ""));
+      }
+      continue;
+    }
+
+    if (SKIP_RE.test(clause) || LEVEL_INTERNAL_RE.test(clause)) continue;
+    const nums = priceNumbers(clause);
+    if (!nums.length) continue;
+    if (foreign(nums)) continue;
+    if (/(QQQ|SPY|标普|纳指|大盘)/.test(clause)) continue;
+    if (recordsExecutedSale(clause)) continue;
+    // Commentary, not a level: a current-price remark, a chart pattern being confirmed,
+    // or a remark about how unlikely a move is (unless it also names a level or a plan)
+    if (/^现(?:价)?\s*约?\s*\d/.test(clause)) continue;
+    if (/双顶|双底|头肩/.test(clause) && !LEVEL_WORD_RE.test(clause)) continue;
+    if (/概率/.test(clause) && !LEVEL_WORD_RE.test(clause)) {
+      // Keep a stated rebound destination (「超预期可回170–180」); drop likelihood remarks
+      // such as 「再冲前高430概率很小」, which are not a level.
+      const dest = clause.match(/可回\s*\d[^，,；;]*/);
+      if (!dest || /概率\s*(?:很)?(?:小|不大|低)/.test(clause)) continue;
+      wording.push(dest[0].trim());
+      continue;
+    }
+    wording.push(clause.replace(/[，,]$/, ""));
+  }
+  return { levels: levels.filter((l) => !foreign((l.value.match(/\d+(?:\.\d+)?/g) ?? []).map(Number))), wording };
+}
+
+const numRe = (n: string) => new RegExp(`(?<![\\d.])${n.replace(".", "\\.")}(?![\\d])`);
+
+/**
+ * Drop levels the shown reason already states clearly: the kind word (止损 / 目标 / 支撑,
+ * or 跌破 for a broken support) and the same number(s) in one sentence.
+ */
+export function dropLevelsInReason(parsed: KeyLevels, reason: string): KeyLevels {
+  const text = (reason || "").replace(/\s+/g, "");
+  const sentences = text.split(/[；;。！!？?]/);
+  const stated = (word: string, nums: string[]) =>
+    sentences.some((sen) => sen.includes(word) && nums.every((n) => numRe(n).test(sen)));
+  const levels = parsed.levels.filter((lv) => {
+    const nums = lv.value.match(/\d+(?:\.\d+)?/g) ?? [];
+    if (!nums.length) return true;
+    return !stated(lv.broken ? "跌破" : lv.label, nums);
+  });
+  const norm = (x: string) => x.replace(/\s+/g, "").replace(/[–—~]/g, "-");
+  const wording = parsed.wording.filter((w) => {
+    if (norm(text).includes(norm(w))) return false;
+    // Every price in the source clause is already written in the reason: don't repeat it
+    const nums = (w.match(/(?<![\d.\/])\d+(?:\.\d+)?(?![\d])/g) ?? []).filter(
+      (n) => !/^\d{1,2}$/.test(n) || !new RegExp(`${n}\s*(?:年|月|日|号|MA|EMA|周)`).test(w),
+    );
+    if (nums.length && nums.every((n) => numRe(n).test(text))) return false;
+    return true;
+  });
+  return { levels, wording };
+}
+
+/**
+ * A sale or reduction that already happened (已卖出, 已减仓, 清仓了…). Price plans such as
+ * 「400 以上就卖」 are kept, and negated sells (不卖, 没卖, 不打算清仓) are not sales.
+ */
+const EXECUTED_SALE_RE =
+  /(?:已|已经|此前已|之前已|上周|昨天|昨日|今日|今天)(?:经)?(?:全部|部分|分批)?(?:卖出|卖掉|卖了|减仓|减持|清仓|平仓)|(?:卖出|卖掉|卖|减仓|减持|清仓|平仓|减)了|卖了\s*\d|(?:sold|trimmed)\b/i;
+
+function recordsExecutedSale(clause: string): boolean {
+  const text = withoutNegatedSell(clause).replace(/(?:不|没|未|无)(?:打算|会|再)?(?:卖|减仓|清仓|平仓)/g, "");
+  return EXECUTED_SALE_RE.test(text);
+}
+
+/**
+ * Common Chinese / English names for US tickers, so a search by company name finds every row of
+ * that ticker even when the sheet row itself only carries another spelling.
+ * Leveraged ETFs are deliberately not mapped to the underlying company's name.
+ */
+const TICKER_ALIASES: Record<string, string[]> = {
+  AAPL: ["苹果", "Apple"],
+  MSFT: ["微软", "Microsoft"],
+  GOOGL: ["谷歌", "Google", "Alphabet"],
+  GOOG: ["谷歌", "Google", "Alphabet"],
+  AMZN: ["亚马逊", "Amazon"],
+  META: [],
+  NVDA: ["英伟达", "辉达", "Nvidia"],
+  TSLA: ["特斯拉", "Tesla"],
+  AVGO: ["博通", "Broadcom"],
+  MU: ["美光", "美光科技", "Micron"],
+  NFLX: ["奈飞", "网飞", "Netflix"],
+  ORCL: ["甲骨文", "Oracle"],
+  TSM: ["台积电", "TSMC", "Taiwan Semiconductor"],
+  AMD: ["超威", "超微", "美国超微", "AMD"],
+  INTC: ["英特尔", "Intel"],
+  QCOM: ["高通", "Qualcomm"],
+  COST: ["好市多", "开市客", "Costco"],
+  ADBE: ["奥多比", "Adobe"],
+  CRM: ["赛富时", "Salesforce"],
+  PLTR: ["帕兰提尔", "Palantir"],
+  ARM: ["Arm"],
+  ASML: ["阿斯麦", "ASML"],
+  AMAT: ["应用材料", "Applied Materials"],
+  LRCX: ["泛林", "拉姆研究", "Lam Research"],
+  KLAC: ["科磊", "KLA"],
+  MRVL: ["迈威尔", "Marvell"],
+  TXN: ["德州仪器", "Texas Instruments"],
+  IBM: ["国际商业机器", "IBM"],
+  CSCO: ["思科", "Cisco"],
+  DELL: ["戴尔", "Dell"],
+  SMCI: ["超微电脑", "Supermicro"],
+  COIN: ["Coinbase"],
+  MSTR: ["微策略", "Strategy", "MicroStrategy"],
+  HOOD: ["罗宾汉", "Robinhood"],
+  PYPL: ["贝宝", "PayPal"],
+  V: ["维萨", "Visa"],
+  MA: ["万事达", "Mastercard"],
+  JPM: ["摩根大通", "JPMorgan"],
+  GS: ["高盛", "Goldman Sachs"],
+  BAC: ["美国银行", "Bank of America"],
+  WMT: ["沃尔玛", "Walmart"],
+  KO: ["可口可乐", "Coca-Cola"],
+  PEP: ["百事", "Pepsi"],
+  MCD: ["麦当劳", "McDonald's"],
+  SBUX: ["星巴克", "Starbucks"],
+  NKE: ["耐克", "Nike"],
+  DIS: ["迪士尼", "Disney"],
+  LLY: ["礼来", "Eli Lilly"],
+  PFE: ["辉瑞", "Pfizer"],
+  MRNA: ["莫德纳", "Moderna"],
+  UNH: ["联合健康", "UnitedHealth"],
+  JNJ: ["强生", "Johnson & Johnson"],
+  BABA: ["阿里巴巴", "Alibaba"],
+  PDD: ["拼多多", "PDD"],
+  JD: ["京东"],
+  BIDU: ["百度", "Baidu"],
+  NIO: ["蔚来", "NIO"],
+  BRK: ["伯克希尔", "Berkshire"],
+  "BRK.B": ["伯克希尔", "Berkshire"],
+  "BRK.A": ["伯克希尔", "Berkshire"],
+  UBER: ["优步", "Uber"],
+  ABNB: ["爱彼迎", "Airbnb"],
+  SHOP: ["Shopify"],
+  SNOW: ["Snowflake"],
+  CRWD: ["CrowdStrike"],
+  PANW: ["Palo Alto Networks"],
+  NOW: ["ServiceNow"],
+  ISRG: ["直觉外科", "Intuitive Surgical"],
+  APP: ["AppLovin"],
+  RKLB: ["火箭实验室", "Rocket Lab"],
+  ASTS: ["AST SpaceMobile"],
+  DIA: ["道指", "道琼斯"],
+  ETHA: ["以太坊"],
+  GE: ["通用电气"],
+  AAOI: ["应用光电"],
+  SPCX: ["SpaceX", "太空探索"],
+  CRWV: ["CoreWeave"],
+  CRCL: ["Circle"],
+  NBIS: ["Nebius"],
+  SOFI: ["SoFi"],
+  IONQ: ["IonQ"],
+  SNDK: ["闪迪", "Sandisk"],
+  WDC: ["西部数据", "Western Digital"],
+  SKHY: ["SK海力士", "SK Hynix"],
+  CEG: ["Constellation Energy"],
+  VST: ["Vistra"],
+  OKLO: ["Oklo"],
+  BA: ["波音", "Boeing"],
+  XOM: ["埃克森美孚", "Exxon"],
+  CVX: ["雪佛龙", "Chevron"],
+  QQQ: ["纳指", "纳斯达克100", "Invesco QQQ"],
+  SPY: ["标普500", "标普", "S&P 500"],
+  VOO: ["标普500", "S&P 500"],
+  IWM: ["罗素2000", "Russell 2000"],
+  SMH: ["半导体ETF", "VanEck Semiconductor"],
+  TLT: ["美国长期国债", "Treasury"],
+};
+
+const normTicker = (t: string) => t.trim().toUpperCase();
+
+/** Normalize search text: case, full-width characters and whitespace. */
+export function normalizeSearch(text: string): string {
+  return (text || "")
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/\s+/g, "");
+}
+
+/**
+ * Names known for each ticker: the alias table plus every name the sheets themselves use for
+ * that ticker (recommendation rows and holdings), shared across all rows of the ticker.
+ */
+export function buildTickerNames(
+  quotes: { ticker: string; name: string }[],
+  holdingsBook: Record<string, { ticker: string; name: string }[]> = {},
+): Map<string, string[]> {
+  const map = new Map<string, Set<string>>();
+  const add = (ticker: string, name: string) => {
+    const key = normTicker(ticker);
+    if (!key) return;
+    const set = map.get(key) ?? new Set<string>();
+    const n = (name || "").trim();
+    if (n && normTicker(n) !== key) set.add(n);
+    map.set(key, set);
+  };
+  for (const [t, names] of Object.entries(TICKER_ALIASES)) for (const n of names) add(t, n);
+  for (const q of quotes) add(q.ticker, q.name);
+  for (const list of Object.values(holdingsBook)) for (const h of list) add(h.ticker, h.name);
+  return new Map([...map].map(([k, v]) => [k, [...v]]));
+}
+
+export function tickerSearchNames(names: Map<string, string[]>, ticker: string): string[] {
+  return names.get(normTicker(ticker)) ?? [];
 }
