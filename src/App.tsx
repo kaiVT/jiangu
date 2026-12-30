@@ -29,10 +29,22 @@ import {
   winRate,
 } from "./lib/sheet";
 
+import { BottomNav, type AppNavTab } from "./components/BottomNav";
+import { OverviewTab } from "./components/OverviewTab";
+import { TickerSummaryCard } from "./components/TickerSummaryCard";
+
 type ThemePref = "system" | "light" | "dark" | "paper";
 type ResolvedTheme = "light" | "dark" | "paper";
 type StatusFilter = "all" | "buy" | "wait" | "up";
 type BloggerStatusFilter = StatusFilter;
+
+const OVERVIEW_TAB_ID = "__overview__";
+
+const THEME_COLORS: Record<ResolvedTheme, string> = {
+  light: "#FFFFFF",
+  dark: "#0C0E13",
+  paper: "#FBF9F4",
+};
 
 type OverlaySnapshot = {
   jgDepth: number;
@@ -50,6 +62,26 @@ function readSnapshot(): OverlaySnapshot {
 function segmentOf(q: Quote): "buy" | "wait" | "up" {
   const kind = quoteStatus(q).kind;
   return kind === "buy" ? "buy" : kind === "up" ? "up" : "wait";
+}
+
+/** Subtle buy-point proximity progress bar (0–100%). Fuller = closer to or already at buy point. */
+function buyDistanceBar(q: Quote): { pct: number; tone: "buy" | "wait" | "up" } | null {
+  if (q.buy == null || q.buy <= 0 || q.spot <= 0) return null;
+  const kind = quoteStatus(q).kind;
+  const distPct = ((q.spot - q.buy) / q.buy) * 100;
+  if (kind === "buy" || distPct <= 0) {
+    return { pct: 100, tone: "buy" };
+  }
+  if (kind === "up") {
+    return { pct: 22, tone: "up" };
+  }
+  if (distPct <= 3) {
+    return { pct: Math.round(96 - (distPct / 3) * 14), tone: "buy" };
+  }
+  if (distPct <= 15) {
+    return { pct: Math.round(80 - ((distPct - 3) / 12) * 52), tone: "wait" };
+  }
+  return { pct: 16, tone: "wait" };
 }
 
 const THEME_KEY = "jiangu_theme_v2";
@@ -72,12 +104,13 @@ function resolveTheme(pref: ThemePref): ResolvedTheme {
 }
 
 /**
- * Default tab: a stored blogger stays; anything else (removed tabs, unknown values, nothing stored)
- * opens the first blogger. Resolved synchronously so the first paint is already right.
+ * Default tab: __overview__ or a stored blogger stays; anything else opens the first blogger.
+ * Resolved synchronously so the first paint is already right.
  */
 function loadDefaultTab(): string {
   try {
     const saved = localStorage.getItem(DEFAULT_TAB_KEY);
+    if (saved === OVERVIEW_TAB_ID) return OVERVIEW_TAB_ID;
     if (saved && AUTHOR_ORDER.includes(saved)) return saved;
   } catch {
     // storage unavailable
@@ -130,11 +163,17 @@ export default function App() {
 
   const [themePref, setThemePref] = useState<ThemePref>(loadThemePref);
   const [defaultTab, setDefaultTab] = useState<string>(loadDefaultTab);
-  const [activeTab, setActiveTab] = useState<string>(loadDefaultTab);
+  const [navTab, setNavTab] = useState<AppNavTab>(() =>
+    loadDefaultTab() === OVERVIEW_TAB_ID ? "overview" : "bloggers",
+  );
+  const [activeTab, setActiveTab] = useState<string>(() => {
+    const saved = loadDefaultTab();
+    return saved === OVERVIEW_TAB_ID ? AUTHOR_ORDER[0] : saved;
+  });
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [searchOpen, setSearchOpen] = useState(false);
 
   const [search, setSearch] = useState("");
+  const [searchAuthorFilter, setSearchAuthorFilter] = useState<string | null>(null);
   const [bloggerStatus, setBloggerStatus] = useState<BloggerStatusFilter>("all");
   const [refreshDone, setRefreshDone] = useState(false);
   const refreshDoneTimer = useRef<number | null>(null);
@@ -150,6 +189,8 @@ export default function App() {
   const settingsHistoryPushed = useRef<boolean>(false);
   const settingsScrollY = useRef<number>(0);
   const searchScrollY = useRef<number | null>(null);
+  const prevNavTab = useRef<"overview" | "bloggers">("bloggers");
+  const skipSearchFocus = useRef<boolean>(false);
   const expandAnchor = useRef<{ id: string; top: number; bottom: number } | null>(null);
   const detailScrollY = useRef<number>(0);
 
@@ -163,10 +204,13 @@ export default function App() {
     if (st.jgDepth || st.jgDetail || st.jgSettings) window.history.replaceState({ jgDepth: 0 }, "");
   }, []);
 
-  // Sync theme with system preference when set to "system"
+  // Sync theme + meta theme-color with system preference when set to "system"
   useEffect(() => {
     const apply = () => {
-      document.documentElement.setAttribute("data-theme", resolveTheme(themePref));
+      const resolved = resolveTheme(themePref);
+      document.documentElement.setAttribute("data-theme", resolved);
+      const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+      if (meta) meta.setAttribute("content", THEME_COLORS[resolved]);
     };
     apply();
     localStorage.setItem(THEME_KEY, themePref);
@@ -331,7 +375,7 @@ export default function App() {
   // Any view change drops the temporary top space so it never leaks onto another tab/search/filter.
   useLayoutEffect(() => {
     clearAnchorPad();
-  }, [activeTab, searchOpen, bloggerStatus]);
+  }, [activeTab, navTab, bloggerStatus]);
 
   /** Leave the current list view (tab switch): drop our overlay entries without leaving the site. */
   const dropOverlays = useCallback(() => {
@@ -340,10 +384,19 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (searchOpen) {
+    if (navTab === "search") {
+      if (skipSearchFocus.current) {
+        skipSearchFocus.current = false;
+        return;
+      }
       setTimeout(() => searchInputRef.current?.focus(), 40);
     }
-  }, [searchOpen]);
+  }, [navTab]);
+
+  // Reset blogger filter chip whenever search query changes
+  useEffect(() => {
+    setSearchAuthorFilter(null);
+  }, [search]);
 
 
   const handleSetDefaultTab = (tab: string) => {
@@ -433,7 +486,7 @@ export default function App() {
     () => buildTickerNames(cleanBloggerQuotes, data?.holdingsBook ?? {}),
     [cleanBloggerQuotes, data],
   );
-  const isSearchMode = searchOpen || Boolean(searchQuery);
+  const isSearchMode = navTab === "search";
 
   // Cancelling search puts the list back where it was before search opened
   const wasSearchMode = useRef(false);
@@ -445,6 +498,106 @@ export default function App() {
     }
     wasSearchMode.current = isSearchMode;
   }, [isSearchMode]);
+
+  const exitSearch = useCallback(() => {
+    dropOverlays();
+    setSearch("");
+    setSearchAuthorFilter(null);
+    setExpandedQuoteId(null);
+    setNavTab(prevNavTab.current);
+  }, [dropOverlays]);
+
+  const handleSelectNavTab = useCallback(
+    (next: AppNavTab) => {
+      if (next === navTab) {
+        if (next === "search") searchInputRef.current?.focus();
+        else window.scrollTo({ top: 0, behavior: "smooth" });
+        return;
+      }
+      dropOverlays();
+      setExpandedQuoteId(null);
+      setExpandedHoldingId(null);
+      if (next === "search") {
+        if (navTab === "overview" || navTab === "bloggers") {
+          prevNavTab.current = navTab;
+        }
+        searchScrollY.current = window.scrollY;
+        window.scrollTo(0, 0);
+        setNavTab("search");
+      } else {
+        setSearch("");
+        setSearchAuthorFilter(null);
+        searchScrollY.current = null;
+        prevNavTab.current = next;
+        setNavTab(next);
+        window.scrollTo(0, 0);
+      }
+    },
+    [navTab, dropOverlays],
+  );
+
+  const handlePickTickerFromOverview = useCallback(
+    (ticker: string) => {
+      dropOverlays();
+      prevNavTab.current = "overview";
+      searchScrollY.current = window.scrollY;
+      skipSearchFocus.current = true;
+      setExpandedQuoteId(null);
+      setSearchAuthorFilter(null);
+      setSearch(ticker);
+      setNavTab("search");
+      window.scrollTo(0, 0);
+    },
+    [dropOverlays],
+  );
+
+  const handlePickBloggerFromOverview = useCallback(
+    (bloggerId: string) => {
+      dropOverlays();
+      setExpandedQuoteId(null);
+      setExpandedHoldingId(null);
+      setHoldingsOpen(false);
+      setBloggerStatus("all");
+      setActiveTab(bloggerId);
+      prevNavTab.current = "bloggers";
+      setNavTab("bloggers");
+      window.scrollTo(0, 0);
+    },
+    [dropOverlays],
+  );
+
+  // Escape key clears and exits search cleanly
+  useEffect(() => {
+    if (!isSearchMode || settingsOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        exitSearch();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isSearchMode, settingsOpen, exitSearch]);
+
+  const hotConsensusTickers = useMemo(() => {
+    const map = new Map<string, { ticker: string; authors: Set<string>; buyCount: number; total: number }>();
+    for (const q of cleanBloggerQuotes) {
+      const sym = q.ticker.toUpperCase();
+      let entry = map.get(sym);
+      if (!entry) {
+        entry = { ticker: sym, authors: new Set(), buyCount: 0, total: 0 };
+        map.set(sym, entry);
+      }
+      entry.authors.add(q.author || "老李");
+      entry.total += 1;
+      if (quoteStatus(q).kind === "buy") entry.buyCount += 1;
+    }
+    return [...map.values()]
+      .filter((e) => e.authors.size >= 2)
+      .sort((a, b) => b.buyCount - a.buyCount || b.authors.size - a.authors.size || b.total - a.total)
+      .slice(0, 8)
+      .map((e) => ({ ticker: e.ticker, authorCount: e.authors.size, buyCount: e.buyCount }));
+  }, [cleanBloggerQuotes]);
 
   const searchResults = useMemo(() => {
     if (!searchQuery) return [];
@@ -458,6 +611,32 @@ export default function App() {
       })
       .sort((a, b) => b.dateKey - a.dateKey || a.ticker.localeCompare(b.ticker));
   }, [cleanBloggerQuotes, searchQuery, needle, tickerNames]);
+
+  const searchSummary = useMemo(() => {
+    if (!searchResults.length) return null;
+    const byTicker = new Map<string, Quote[]>();
+    for (const r of searchResults) {
+      const sym = r.ticker.toUpperCase();
+      const arr = byTicker.get(sym) ?? [];
+      arr.push(r);
+      byTicker.set(sym, arr);
+    }
+    if (byTicker.size === 1) {
+      const [[ticker, rows]] = byTicker.entries();
+      return { ticker, rows };
+    }
+    const exactKey = searchQuery.toUpperCase();
+    if (byTicker.has(exactKey)) {
+      return { ticker: exactKey, rows: byTicker.get(exactKey)! };
+    }
+    return null;
+  }, [searchResults, searchQuery]);
+
+  const displayedSearchResults = useMemo(() => {
+    const base = searchSummary ? searchSummary.rows : searchResults;
+    if (!searchAuthorFilter) return base;
+    return base.filter((q) => (q.author || "老李") === searchAuthorFilter);
+  }, [searchSummary, searchResults, searchAuthorFilter]);
 
   const activeAuthorGroup = useMemo(
     () => authorGroups.find((g) => g.id === activeTab) ?? null,
@@ -522,6 +701,7 @@ export default function App() {
     const keyLevels = q.levels
       ? dropLevelsInReason(parseKeyLevels(q.levels, q.ticker, q.spot), cleanNote)
       : { levels: [], wording: [] };
+    const distBar = buyDistanceBar(q);
 
     return (
       <div key={q.id} className="quote-item" data-quote-id={q.id}>
@@ -537,6 +717,14 @@ export default function App() {
               {isFreshQuote(q, todayKey) && <FreshDot />}
             </div>
             {subtitle && <div className="quote-sub">{subtitle}</div>}
+            {distBar && (
+              <div className="quote-dist-bar" aria-hidden="true">
+                <span
+                  className={`quote-dist-fill ${distBar.tone}`}
+                  style={{ width: `${distBar.pct}%` }}
+                />
+              </div>
+            )}
           </div>
           <div className="quote-right">
             <div className="quote-spot">{formatTickerPrice(q.spot, q.ticker)}</div>
@@ -683,27 +871,6 @@ export default function App() {
         <div className="top-actions">
           <button
             type="button"
-            className={`icon-btn${isSearchMode ? " active" : ""}`}
-            aria-label="搜索"
-            onClick={() => {
-              // The bar is reachable mid-list now, so start search results from the top
-              if (!isSearchMode) {
-                searchScrollY.current = window.scrollY;
-                window.scrollTo(0, 0);
-                setSearchOpen(true);
-              } else {
-                setSearch("");
-                setSearchOpen(false);
-              }
-            }}
-          >
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-              <circle cx="11" cy="11" r="7.5" />
-              <line x1="20" y1="20" x2="16.4" y2="16.4" />
-            </svg>
-          </button>
-          <button
-            type="button"
             className={`icon-btn${settingsOpen ? " active" : ""}`}
             aria-label="设置"
             onClick={() => {
@@ -758,10 +925,7 @@ export default function App() {
           <button
             type="button"
             className="search-cancel"
-            onClick={() => {
-              setSearch("");
-              setSearchOpen(false);
-            }}
+            onClick={exitSearch}
           >
             取消
           </button>
@@ -769,8 +933,8 @@ export default function App() {
       )}
       </div>
 
-      {/* #5: Hide source tabs during search mode so there is zero conflict */}
-      {!isSearchMode && (
+      {/* Show source tabs only on the Bloggers tab */}
+      {navTab === "bloggers" && (
         <div className="tabs-shell">
           <nav className="tabs-row" aria-label="来源分类">
             {tabIds.map((tab) => (
@@ -799,20 +963,90 @@ export default function App() {
       {error && <div className="error-banner">{error}</div>}
 
       {loading && !data ? (
-        <div className="state-box">正在实时拉取 Google Sheet 数据…</div>
+        <main className="jg-skeleton-wrap" aria-busy="true" aria-label="正在加载数据" data-testid="loading-skeleton">
+          <div className="jg-skeleton-head">
+            <div className="jg-skeleton jg-skeleton-avatar" />
+            <div className="jg-skeleton-lines">
+              <div className="jg-skeleton jg-skeleton-line w-40" />
+              <div className="jg-skeleton jg-skeleton-line w-28" />
+            </div>
+          </div>
+          <div className="jg-skeleton jg-skeleton-pill" />
+          {[0, 1, 2, 3, 4].map((i) => (
+            <div key={i} className="jg-skeleton-row">
+              <div className="jg-skeleton-lines flex-1">
+                <div className="jg-skeleton jg-skeleton-line w-24" />
+                <div className="jg-skeleton jg-skeleton-line w-56" />
+              </div>
+              <div className="jg-skeleton-lines right">
+                <div className="jg-skeleton jg-skeleton-line w-16" />
+                <div className="jg-skeleton jg-skeleton-line w-12" />
+              </div>
+            </div>
+          ))}
+        </main>
+      ) : navTab === "overview" ? (
+        <OverviewTab
+          quotes={cleanBloggerQuotes}
+          authorGroups={authorGroups}
+          onPickTicker={handlePickTickerFromOverview}
+          onPickBlogger={handlePickBloggerFromOverview}
+        />
       ) : isSearchMode ? (
-        <main>
+        <main data-testid="search-tab">
           {searchQuery ? (
             <>
+              {searchSummary && (
+                <TickerSummaryCard
+                  ticker={searchSummary.ticker}
+                  rows={searchSummary.rows}
+                  selectedAuthor={searchAuthorFilter}
+                  onSelectAuthor={setSearchAuthorFilter}
+                />
+              )}
               <div className="summary-row">
                 <div className="summary-left">
-                  全站匹配 <b>{searchResults.length}</b> 条记录
+                  {searchAuthorFilter ? (
+                    <>
+                      <b>{searchAuthorFilter}</b> 匹配 <b>{displayedSearchResults.length}</b> 条记录
+                    </>
+                  ) : (
+                    <>
+                      全站匹配 <b>{displayedSearchResults.length}</b> 条记录
+                    </>
+                  )}
                 </div>
               </div>
-              {renderDateGroups(searchResults, true)}
+              {renderDateGroups(displayedSearchResults, true)}
             </>
           ) : (
-            <div className="state-box">输入股票代码、公司名或博主名开始全站搜索</div>
+            <div className="search-empty-wrap">
+              <div className="search-empty-hint">输入股票代码、公司名或博主名开始全站搜索</div>
+              {hotConsensusTickers.length > 0 && (
+                <div className="search-hot-section">
+                  <div className="search-hot-label">热门共振</div>
+                  <div className="search-hot-chips">
+                    {hotConsensusTickers.map((item) => (
+                      <button
+                        key={item.ticker}
+                        type="button"
+                        className="search-hot-chip"
+                        data-testid={`hot-chip-${item.ticker}`}
+                        onClick={() => {
+                          skipSearchFocus.current = true;
+                          setSearch(item.ticker);
+                        }}
+                      >
+                        <span className="search-hot-sym">{item.ticker}</span>
+                        <span className="search-hot-meta">
+                          {item.buyCount > 0 ? `${item.buyCount}到价` : `${item.authorCount}位`}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
           )}
         </main>
       ) : (
@@ -1092,10 +1326,18 @@ export default function App() {
                   onChange={(e) => {
                     const next = e.target.value;
                     handleSetDefaultTab(next);
-                    setActiveTab(next);
+                    if (next === OVERVIEW_TAB_ID) {
+                      setNavTab("overview");
+                      prevNavTab.current = "overview";
+                    } else {
+                      setActiveTab(next);
+                      setNavTab("bloggers");
+                      prevNavTab.current = "bloggers";
+                    }
                     settingsScrollY.current = 0; // different list, start at its top
                   }}
                 >
+                  <option value={OVERVIEW_TAB_ID}>总览</option>
                   {tabIds.map((tab) => (
                     <option key={tab} value={tab}>
                       {tab}
@@ -1126,6 +1368,8 @@ export default function App() {
       <footer className="footer-note">
         浏览器实时直拉 Google Sheet · 仅跟踪买入机会
       </footer>
+
+      <BottomNav active={navTab} onSelect={handleSelectNavTab} />
     </div>
   );
 }

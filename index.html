@@ -13,6 +13,9 @@
             ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
             : mode;
           document.documentElement.setAttribute("data-theme", resolved);
+          var tc = resolved === "dark" ? "#0C0E13" : resolved === "paper" ? "#FBF9F4" : "#FFFFFF";
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute("content", tc);
         } catch (e) {}
       })();
     </script>
@@ -21,7 +24,7 @@
     <link rel="manifest" href="./manifest.webmanifest" />
     <meta name="apple-mobile-web-app-title" content="荐股" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="theme-color" content="#0E3B2E" />
+    <meta name="theme-color" content="#FFFFFF" />
   </head>
   <body>
     <div id="root"></div>

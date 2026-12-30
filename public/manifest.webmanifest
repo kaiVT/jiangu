@@ -4,8 +4,8 @@
   "start_url": "/jiangu/",
   "scope": "/jiangu/",
   "display": "standalone",
-  "background_color": "#061D17",
-  "theme_color": "#0E3B2E",
+  "background_color": "#FFFFFF",
+  "theme_color": "#FFFFFF",
   "icons": [
     {
       "src": "./apple-touch-icon.png",
