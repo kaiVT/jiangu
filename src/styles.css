@@ -1677,10 +1677,13 @@ button.load-failed {
   color: var(--green);
 }
 
+.tk-range-track-wrap {
+  padding: 14px 0 12px;
+}
+
 .tk-range-track {
   position: relative;
   height: 8px;
-  margin: 8px 0 6px;
   border-radius: 99px;
   background: var(--surface);
 }
@@ -1690,25 +1693,129 @@ button.load-failed {
   top: 0;
   bottom: 0;
   border-radius: 99px;
-  background: rgba(22, 163, 74, 0.3);
-  border: 1px solid rgba(22, 163, 74, 0.55);
+  background: rgba(22, 163, 74, 0.2);
+  border: 1px solid rgba(22, 163, 74, 0.45);
 }
 
-.tk-range-dot {
+.tk-range-avg-tick {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  transform: translateX(-50%);
+  border-radius: 1px;
+  background: var(--green);
+  opacity: 0.7;
+  z-index: 1;
+}
+
+.tk-hist-dot {
   position: absolute;
   top: 50%;
-  width: 12px;
-  height: 12px;
+  width: 7px;
+  height: 7px;
   transform: translate(-50%, -50%);
   border-radius: 50%;
+  opacity: 0.42;
+  border: 1px solid var(--surface-card);
+  z-index: 2;
+  pointer-events: none;
+}
+
+.tk-spot-pin {
+  position: absolute;
+  top: -6px;
+  bottom: -6px;
+  width: 2.5px;
+  transform: translateX(-50%);
+  border-radius: 2px;
   background: var(--text);
-  border: 2px solid var(--surface-card);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+  box-shadow: 0 0 0 1.5px var(--surface-card);
+  z-index: 5;
+  pointer-events: none;
+}
+
+.tk-spot-pin::before {
+  content: "";
+  position: absolute;
+  top: -3px;
+  left: 50%;
+  width: 6px;
+  height: 6px;
+  transform: translateX(-50%);
+  border-radius: 50%;
+  background: var(--text);
+  border: 1.5px solid var(--surface-card);
+}
+
+.tk-blogger-marker {
+  position: absolute;
+  top: 50%;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--surface-card);
+  color: #ffffff;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 4;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24);
+  transition: opacity 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease;
+}
+
+.tk-blogger-marker.active {
+  z-index: 6;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.32), 0 0 0 2px var(--text);
+}
+
+.tk-blogger-marker.dimmed {
+  opacity: 0.24;
+  z-index: 3;
 }
 
 .tk-range-sub {
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.tk-spot-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.tk-spot-legend-bar {
+  width: 2.5px;
+  height: 10px;
+  border-radius: 2px;
+  background: var(--text);
+  display: inline-block;
+}
+
+.tk-marker-detail {
+  margin-top: 9px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tk-marker-detail b {
+  color: var(--text);
+  font-weight: 700;
 }
 
 .tk-authors {
@@ -1729,7 +1836,7 @@ button.load-failed {
   font-weight: 600;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   cursor: pointer;
 }
 
@@ -1737,6 +1844,17 @@ button.load-failed {
   border-color: var(--text);
   background: var(--surface-card);
   color: var(--text);
+}
+
+.tk-author-price {
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.tk-author-chip.active .tk-author-price {
+  color: var(--green);
 }
 
 .tk-author-dot {
@@ -1847,7 +1965,8 @@ button.load-failed {
   }
   .jg-nav-btn,
   .quote-dist-fill,
-  .ov-bar-fill {
+  .ov-bar-fill,
+  .tk-blogger-marker {
     transition: none !important;
   }
 }
