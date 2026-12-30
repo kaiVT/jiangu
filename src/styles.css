@@ -1602,10 +1602,10 @@ button.load-failed {
   color: var(--green);
 }
 
-/* TickerSummaryCard (cross-blogger buy-point range aggregation) */
+/* TickerSummaryCard (minimalist cross-blogger buy-point range) */
 .tk-card {
   margin: 12px 20px 2px;
-  padding: 14px;
+  padding: 16px;
   border: 1px solid var(--border);
   border-radius: 16px;
   background: var(--surface-card);
@@ -1618,8 +1618,12 @@ button.load-failed {
   gap: 10px;
 }
 
+.tk-title-wrap {
+  min-width: 0;
+}
+
 .tk-title {
-  font-size: 18px;
+  font-size: 17px;
   font-weight: 800;
   letter-spacing: -0.3px;
   color: var(--text);
@@ -1627,63 +1631,38 @@ button.load-failed {
 
 .tk-name {
   font-size: 14px;
-  font-weight: 600;
-  color: var(--text-secondary);
-}
-
-.tk-meta {
-  margin-top: 3px;
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.tk-spot {
-  font-size: 16px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  color: var(--text);
-}
-
-.tk-counts {
-  font-size: 12px;
+  font-weight: 500;
   color: var(--text-muted);
 }
 
-.tk-range-wrap {
-  margin-top: 14px;
-  padding-top: 12px;
-  border-top: 0.5px solid var(--border);
-}
-
-.tk-range-labels,
-.tk-range-sub {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
+.tk-spot {
+  display: block;
+  margin-top: 3px;
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: -0.4px;
   font-variant-numeric: tabular-nums;
-}
-
-.tk-range-labels {
-  font-size: 12.5px;
-  font-weight: 700;
   color: var(--text);
 }
 
-.tk-range-avg {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--green);
+.tk-range-wrap {
+  margin-top: 16px;
 }
 
-.tk-range-track-wrap {
-  padding: 14px 0 12px;
+.tk-range-labels {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  margin-bottom: 9px;
 }
 
 .tk-range-track {
   position: relative;
-  height: 8px;
+  height: 6px;
   border-radius: 99px;
   background: var(--surface);
 }
@@ -1693,173 +1672,106 @@ button.load-failed {
   top: 0;
   bottom: 0;
   border-radius: 99px;
-  background: rgba(22, 163, 74, 0.2);
-  border: 1px solid rgba(22, 163, 74, 0.45);
+  background: rgba(22, 163, 74, 0.22);
 }
 
-.tk-range-avg-tick {
-  position: absolute;
-  top: -3px;
-  bottom: -3px;
-  width: 2px;
-  transform: translateX(-50%);
-  border-radius: 1px;
-  background: var(--green);
-  opacity: 0.7;
-  z-index: 1;
-}
-
-.tk-hist-dot {
+.tk-dot-marker {
   position: absolute;
   top: 50%;
-  width: 7px;
-  height: 7px;
-  transform: translate(-50%, -50%);
+  width: 10px;
+  height: 10px;
+  padding: 0;
+  border: 1.5px solid var(--surface-card);
   border-radius: 50%;
-  opacity: 0.42;
-  border: 1px solid var(--surface-card);
-  z-index: 2;
-  pointer-events: none;
+  transform: translate(-50%, -50%);
+  cursor: pointer;
+  z-index: 3;
+  transition: opacity 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease;
 }
 
-.tk-spot-pin {
+.tk-dot-marker.active {
+  z-index: 6;
+  transform: translate(-50%, -50%) scale(1.35);
+  box-shadow: 0 0 0 2px var(--text);
+}
+
+.tk-dot-marker.dimmed {
+  opacity: 0.22;
+  z-index: 2;
+}
+
+.tk-spot-dot {
   position: absolute;
-  top: -6px;
-  bottom: -6px;
-  width: 2.5px;
-  transform: translateX(-50%);
-  border-radius: 2px;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
   background: var(--text);
-  box-shadow: 0 0 0 1.5px var(--surface-card);
+  border: 2px solid var(--surface-card);
+  transform: translate(-50%, -50%);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.26);
   z-index: 5;
   pointer-events: none;
 }
 
-.tk-spot-pin::before {
-  content: "";
-  position: absolute;
-  top: -3px;
-  left: 50%;
-  width: 6px;
-  height: 6px;
-  transform: translateX(-50%);
-  border-radius: 50%;
-  background: var(--text);
-  border: 1.5px solid var(--surface-card);
+.tk-authors-grid {
+  margin-top: 18px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
 }
 
-.tk-blogger-marker {
-  position: absolute;
-  top: 50%;
-  width: 17px;
-  height: 17px;
-  padding: 0;
-  border-radius: 50%;
-  border: 1.5px solid var(--surface-card);
-  color: #ffffff;
-  font-size: 9.5px;
-  font-weight: 700;
-  line-height: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  z-index: 4;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24);
-  transition: opacity 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease;
-}
-
-.tk-blogger-marker.active {
-  z-index: 6;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.32), 0 0 0 2px var(--text);
-}
-
-.tk-blogger-marker.dimmed {
-  opacity: 0.24;
-  z-index: 3;
-}
-
-.tk-range-sub {
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.tk-spot-legend {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-weight: 600;
-  color: var(--text-secondary);
-}
-
-.tk-spot-legend-bar {
-  width: 2.5px;
-  height: 10px;
-  border-radius: 2px;
-  background: var(--text);
-  display: inline-block;
-}
-
-.tk-marker-detail {
-  margin-top: 9px;
-  padding: 6px 10px;
-  border-radius: 10px;
+.tk-author-pill {
+  border: 1px solid transparent;
   background: var(--surface);
-  font-size: 11.5px;
-  color: var(--text-secondary);
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-variant-numeric: tabular-nums;
-}
-
-.tk-marker-detail b {
   color: var(--text);
-  font-weight: 700;
-}
-
-.tk-authors {
-  margin-top: 12px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 7px;
-}
-
-.tk-author-chip {
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text-secondary);
   border-radius: 99px;
-  padding: 5px 10px;
-  min-height: 30px;
-  font-size: 12px;
-  font-weight: 600;
-  display: inline-flex;
+  padding: 7px 12px;
+  min-height: 34px;
+  font-size: 13px;
+  font-weight: 500;
+  display: flex;
   align-items: center;
-  gap: 5px;
+  justify-content: space-between;
+  gap: 6px;
   cursor: pointer;
+  min-width: 0;
+  transition: border-color 0.15s ease, background 0.15s ease;
 }
 
-.tk-author-chip.active {
+.tk-author-pill.active {
   border-color: var(--text);
   background: var(--surface-card);
-  color: var(--text);
+}
+
+.tk-author-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tk-author-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tk-author-price {
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  color: var(--text-muted);
+  color: var(--text-secondary);
+  flex-shrink: 0;
 }
 
-.tk-author-chip.active .tk-author-price {
+.tk-author-pill.active .tk-author-price {
   color: var(--green);
 }
 
 .tk-author-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   flex-shrink: 0;
 }
@@ -1966,7 +1878,8 @@ button.load-failed {
   .jg-nav-btn,
   .quote-dist-fill,
   .ov-bar-fill,
-  .tk-blogger-marker {
+  .tk-dot-marker,
+  .tk-author-pill {
     transition: none !important;
   }
 }
